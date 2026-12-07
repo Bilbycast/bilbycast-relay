@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -161,7 +161,9 @@ pub struct StreamUsage {
     pub stream: String,
     pub segments: usize,
     pub bytes: u64,
-    /// Seconds since the last successful PUT — how stale this stream is.
+    /// Seconds since the last successful PUT — how stale this stream is —
+    /// across a restart: a stream adopted at startup counts from its newest
+    /// segment on disk until its first PUT, not from the restart.
     pub idle_secs: u64,
     /// True when a per-stream override is in force rather than the node
     /// default, so the operator can tell a deliberate window from a drifted one.
@@ -307,7 +309,15 @@ struct StreamOrigin {
     /// producer stopped kept its disk indefinitely — past retention, with its
     /// manifest still being served. The sweep uses this to tell "quiet" from
     /// "gone".
-    last_put_ms: AtomicU64,
+    ///
+    /// Signed because a stream adopted at startup took its last PUT in the
+    /// previous run: until its first PUT in this one, this is when its newest
+    /// segment on disk was written, before `started` (relay#23). Seeded with
+    /// the start instead, every adopted window read as idle since the restart,
+    /// so a departed session's window looked recent to the manager, which
+    /// holds a stream name back on it, and the sweep gave the window a fresh
+    /// idle grace from the restart. Read through [`idle_ms`](Self::idle_ms).
+    last_put_ms: AtomicI64,
     /// Bytes adopted for this stream from a previous run; 0 for a stream that
     /// began after the restart. Only read while the store's [`ADOPT_HOLD`]
     /// lasts: a stream that adopted nothing is not held.
@@ -327,10 +337,18 @@ impl StreamOrigin {
             order: Mutex::new(VecDeque::new()),
             bytes: AtomicU64::new(0),
             dir,
-            last_put_ms: AtomicU64::new(now_ms),
+            last_put_ms: AtomicI64::new(now_ms as i64),
             adopted_bytes: AtomicU64::new(0),
             adopted_span_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Milliseconds this stream has gone without a PUT, as of `now_ms` on the
+    /// store's clock — across a restart, for a stream adopted at startup.
+    fn idle_ms(&self, now_ms: u64) -> u64 {
+        (now_ms as i64)
+            .saturating_sub(self.last_put_ms.load(Ordering::Relaxed))
+            .max(0) as u64
     }
 }
 
@@ -351,7 +369,8 @@ pub struct OriginStore {
     stream_policy: DashMap<String, OriginPolicy>,
     streams: DashMap<String, Arc<StreamOrigin>>,
     total_bytes: AtomicU64,
-    /// Anchor for `last_put_ms`, so idle time needs no wall clock.
+    /// Anchor for `last_put_ms`, so idle time needs no wall clock — bar an
+    /// adopted stream's, seeded once from its newest segment's mtime.
     started: Instant,
     /// Serialises clip admission — see [`admit_clips`](OriginStore::admit_clips) —
     /// and a stream's removal against it, and holds what each stream and each
@@ -1267,6 +1286,8 @@ impl OriginStore {
             }
         };
         let now = std::time::SystemTime::now();
+        // `now` on the store's clock, to place each stream's newest segment on it.
+        let now_ms = self.now_ms() as i64;
         let mut streams = 0usize;
         let mut adopted = 0usize;
         let mut bytes = 0u64;
@@ -1345,7 +1366,8 @@ impl OriginStore {
             // eviction drops from. `Reverse` reads backwards next to that:
             // reversing the age *ordering* is what puts the largest age first.
             found.sort_by_key(|f| std::cmp::Reverse(f.3));
-            let span = found[0].3.saturating_sub(found[found.len() - 1].3);
+            let newest = found[found.len() - 1].3;
+            let span = found[0].3.saturating_sub(newest);
 
             let origin = self.ensure(&stream);
             let mut stream_bytes = 0u64;
@@ -1382,6 +1404,15 @@ impl OriginStore {
             drop(order);
             origin.adopted_bytes.store(stream_bytes, Ordering::Relaxed);
             origin.adopted_span_ms.store(span.as_millis() as u64, Ordering::Relaxed);
+            // Idle since its newest segment, not since this start — see
+            // `last_put_ms`. Before `started`, so negative; the first PUT
+            // replaces it. The hold keeps the window from the sweep all the
+            // same, so a stream already idle past its grace is retired only
+            // once the hold has ended (`ADOPT_HOLD`).
+            let newest_ms = i64::try_from(newest.as_millis()).unwrap_or(i64::MAX);
+            origin
+                .last_put_ms
+                .store(now_ms.saturating_sub(newest_ms), Ordering::Relaxed);
             bytes += stream_bytes;
             streams += 1;
         }
@@ -1574,9 +1605,7 @@ impl OriginStore {
                     stream: e.key().clone(),
                     segments: o.segments.len(),
                     bytes: o.bytes.load(Ordering::Relaxed),
-                    idle_secs: now_ms
-                        .saturating_sub(o.last_put_ms.load(Ordering::Relaxed))
-                        / 1000,
+                    idle_secs: o.idle_ms(now_ms) / 1000,
                     policy_overridden: self.stream_policy.contains_key(e.key()),
                 }
             })
@@ -1636,7 +1665,7 @@ impl OriginStore {
         }
         let content_type = content_type_for(file);
         let origin = self.ensure(stream);
-        origin.last_put_ms.store(self.now_ms(), Ordering::Relaxed);
+        origin.last_put_ms.store(self.now_ms() as i64, Ordering::Relaxed);
 
         if !is_media_segment(file) {
             // A media playlist may not advertise segments this store cannot
@@ -2484,6 +2513,17 @@ impl OriginStore {
     /// Streams idle beyond `retention + IDLE_GRACE` are dropped outright —
     /// their segments have expired by then, so what remains is an empty
     /// directory plus a manifest advertising nothing.
+    ///
+    /// Idle across a restart: a stream adopted at startup has been idle since
+    /// its newest segment was written, not since the restart. One already
+    /// past its grace then is held, like every adopted window, until the
+    /// manager names its per-stream policies or [`ADOPT_HOLD`] runs out —
+    /// the hold suspends the age test and widens the byte cap by what was
+    /// adopted, so its queue never empties — and is retired by the first
+    /// sweep after that. A restart says nothing about whether a silent
+    /// producer is coming back: read as idle since the restart, a window
+    /// started its grace over at every restart, and looked recent to the
+    /// manager, which holds a stream name back on a recent window, meanwhile.
     pub async fn sweep(&self) {
         let now_ms = self.now_ms();
 
@@ -2496,7 +2536,7 @@ impl OriginStore {
             // not reclaimed on the node's shorter default.
             let pol = self.policy_for(&name);
             let idle_cutoff = (pol.retention + pol.idle_grace).as_millis() as u64;
-            let idle_ms = now_ms.saturating_sub(origin.last_put_ms.load(Ordering::Relaxed));
+            let idle_ms = origin.idle_ms(now_ms);
             let dead = idle_ms >= idle_cutoff;
 
             self.evict(&origin, &pol, if dead { 0 } else { pol.min_segments })
@@ -5555,6 +5595,61 @@ seg-1.m4s
         assert_eq!(s.adopt_hold_until_ms.load(Ordering::Relaxed), 0, "the lapse went unremarked");
         assert!(!s.adopt_hold_active());
         assert!(s.get("show", "seg-00000.m4s").await.is_none(), "trimmed to the default");
+    }
+
+    /// relay#23. An adopted stream was idle since the restart whatever its
+    /// last segment was, so a departed session's window left on disk read as
+    /// taking segments a moment ago, and the manager held a new session under
+    /// that name back on it (`409 relay_drop_pending`) until the relay's own
+    /// sweep retired it, its retention and grace after the restart.
+    #[tokio::test]
+    async fn an_adopted_stream_is_idle_since_its_newest_segment_until_its_first_put() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("origin");
+        std::fs::create_dir_all(root.join("left")).unwrap();
+        std::fs::write(root.join(ORIGIN_MARKER), b"x").unwrap();
+        for (name, secs) in [("seg-00001.m4s", 900), ("seg-00002.m4s", 300)] {
+            std::fs::write(root.join("left").join(name), b"xx").unwrap();
+            age(&root.join("left").join(name), Duration::from_secs(secs));
+        }
+        let s = store(&tmp, 0);
+        let idle = s.usage()[0].idle_secs;
+        assert!(
+            (300..900).contains(&idle),
+            "idle {idle} s: not counted from the newest segment, 300 s old"
+        );
+
+        // The first PUT, a manifest or a segment, says the stream is live.
+        s.put("left", "manifest.m3u8", Bytes::from_static(b"#EXTM3U\n")).await.unwrap();
+        assert_eq!(s.usage()[0].idle_secs, 0, "a PUT left the adopted idle time in place");
+    }
+
+    /// The sweep goes by the same idle time: an adopted window already silent
+    /// past its retention and grace is held while the restart hold lasts,
+    /// like every adopted window, and retired by the first sweep after it —
+    /// not a whole retention and grace after the restart. One whose producer
+    /// is still pushing is kept.
+    #[tokio::test]
+    async fn the_sweep_retires_an_adopted_window_already_idle_once_the_hold_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Ten segments, the newest 382 s old, against one minute's retention
+        // and one minute's grace.
+        left_behind(&tmp, "gone", 10, 400);
+        // The newest 12 s old: the edge is still pushing, between segments.
+        left_behind(&tmp, "live", 10, 30);
+        let s = store(&tmp, 0);
+        s.set_default_policy(one_minute());
+
+        s.sweep().await;
+        assert!(s.holds_stream("gone"), "retired before the manager spoke");
+        assert_eq!(s.usage().iter().find(|u| u.stream == "gone").unwrap().segments, 10);
+
+        s.take_manager_policy(&OriginPolicyUpdate { default: None, per_stream: Some(vec![]) });
+        s.sweep().await;
+        assert!(!s.holds_stream("gone"), "a window silent past its grace outlived the hold");
+        assert!(!tmp.path().join("origin/gone").exists(), "its directory stayed behind");
+        assert!(s.holds_stream("live"), "a live stream was retired");
+        assert_eq!(s.usage()[0].segments, 10, "the live window lost segments inside its retention");
     }
 
     /// What `f` logs, as the relay's own log reads.

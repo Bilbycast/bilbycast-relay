@@ -1461,6 +1461,31 @@ the manager made while the store was still walking the adopted files is
 applied from the retained value and ends the hold the same way as one that
 arrives later.
 
+**An adopted stream is idle since its newest segment, not since the restart.**
+Until its first PUT, its `idle_secs` on `distribution.origin_streams[]` counts
+from when its newest segment on disk was written, and the sweep judges its idle
+grace on the same clock. Up to v0.21.0 both counted from the restart, so every
+adopted window looked recent: the manager, which will not make a drop it owes
+under a name while the relay reports taking segments under it since the drop
+was owed, refused a new session or stream under the name of a departed session
+whose window was still on disk (`409 relay_drop_pending`) until the relay
+retired that window, and the sweep gave each adopted window its retention and
+idle grace afresh at every restart. The hold still decides when anything
+adopted can go. A window already silent past its retention and grace is held
+like every other until the manager names its per-stream policies or the ten
+minutes pass — no trimming by age, so the stream keeps its segments and is not
+retired — and the first sweep after that (within 30 s) retires it. That is the
+right end for it. The hold exists so that nothing is judged against the node
+default before the manager has named the window each session keeps; once it
+has, a stream silent for longer than its retention and grace holds nothing
+inside that window — every segment is older than the retention, and goes by age
+at the first eviction after the hold whichever clock idle is read on — so what
+the earlier retirement takes is only what retirement always takes: the segment
+floor, which protects a live player and has none to protect here, and a
+manifest advertising nothing. A restart says nothing about whether a silent
+producer is coming back. A producer still pushing is unaffected: its first PUT
+after the restart, a manifest or a segment, sets the clock to now.
+
 The manager names per-stream policies within a minute of the relay
 reconnecting **only to a relay with DVR work** — a session whose window it is
 sending or withdrawing there. On any other relay the hold runs its full ten
@@ -2291,6 +2316,10 @@ See `../../testbed/configs/relay-distribution.json`:
   Health reports the result per stream on `distribution.origin_streams[]` —
   segments, bytes, idle seconds, and whether an override is in force — because
   `origin_bytes` alone says the node is full but not which stream filled it.
+  `idle_secs` is the time since the stream's last PUT, across a restart: a
+  stream adopted at startup counts from its newest segment on disk until its
+  first PUT (see "A relay restart keeps the window"). Up to v0.21.0 it counted
+  from the restart.
 
 - **`drop_origin_streams` removes streams outright, and is destructive.** The
   same `configure_distribution` action takes an array of stream names:

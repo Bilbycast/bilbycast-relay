@@ -261,7 +261,10 @@ pub struct OriginStreamUsage {
     pub stream: String,
     pub segments: u64,
     pub bytes: u64,
-    /// Seconds since the last successful PUT.
+    /// Seconds since the last successful PUT, across a restart: a stream
+    /// adopted at startup counts from its newest segment on disk until its
+    /// first PUT (up to v0.21.0, from the restart). The manager holds a
+    /// stream name back while this says the stream took a segment recently.
     pub idle_secs: u64,
     /// Whether a per-stream retention override is in force, so the operator
     /// can tell a deliberately long window from a drifted one.
