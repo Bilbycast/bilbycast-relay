@@ -317,6 +317,12 @@ struct StreamOrigin {
     /// so a departed session's window looked recent to the manager, which
     /// holds a stream name back on it, and the sweep gave the window a fresh
     /// idle grace from the restart. Read through [`idle_ms`](Self::idle_ms).
+    ///
+    /// That seed reads the host's wall clock: the segment's modification time
+    /// against the time of adoption, as `SegmentMeta::stored_at` already does
+    /// for every adopted segment's retention age. A step of that clock between
+    /// the write and the restart moves it by the step until the first PUT; a
+    /// modification time in the future seeds the start.
     last_put_ms: AtomicI64,
     /// Bytes adopted for this stream from a previous run; 0 for a stream that
     /// began after the restart. Only read while the store's [`ADOPT_HOLD`]

@@ -1470,7 +1470,14 @@ under a name while the relay reports taking segments under it since the drop
 was owed, refused a new session or stream under the name of a departed session
 whose window was still on disk (`409 relay_drop_pending`) until the relay
 retired that window, and the sweep gave each adopted window its retention and
-idle grace afresh at every restart. The hold still decides when anything
+idle grace afresh at every restart. The manager's claim check reads the same
+field: it takes a stream idle for under two minutes for live, and refuses a
+name live on the relay that nobody holds to every group but the relay's owner
+(`409 stream_unclaimed_live`), so up to v0.21.0 every adopted window counted as
+live for two minutes after each restart. Now an adopted window counts only if
+its newest segment is under two minutes old, and a producer still pushing
+reads as not live from the restart until its first PUT if the relay was down
+for longer than that. The hold still decides when anything
 adopted can go. A window already silent past its retention and grace is held
 like every other until the manager names its per-stream policies or the ten
 minutes pass — no trimming by age, so the stream keeps its segments and is not
@@ -1485,6 +1492,18 @@ floor, which protects a live player and has none to protect here, and a
 manifest advertising nothing. A restart says nothing about whether a silent
 producer is coming back. A producer still pushing is unaffected: its first PUT
 after the restart, a manifest or a segment, sets the clock to now.
+
+That age is read off the host's wall clock: the newest segment's modification
+time against the time of adoption, the same reading that already gives every
+adopted segment its age for retention. A step of that clock between the write
+and the restart moves the idle time by the step until the stream's first PUT.
+A clock that was slow when the segment was written and has been stepped
+forward since (a host with no real-time clock, corrected by NTP) makes the
+stream read as idle for longer than it has been. A stream that took segments
+after the manager wrote a drop it owes under the name can then read as older
+than the debt, and once it also reads as more than two minutes idle the manager
+makes the drop over it rather than hold the name back. A modification time in
+the future reads as written at the restart, which errs towards holding.
 
 The manager names per-stream policies within a minute of the relay
 reconnecting **only to a relay with DVR work** — a session whose window it is
