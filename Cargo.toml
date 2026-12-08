@@ -32,6 +32,16 @@ quinn = "0.11.12"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2.2.0"
 rcgen = "0.14.10"
+# The keys a QUIC endpoint resets a crashed relay's connections with
+# (`server::EndpointKeys`): HKDF-SHA256 from the node secret, and the HMAC key
+# type quinn signs resets with. Not new to the build: quinn and rustls already
+# link this crate, at this version, for the same work.
+ring = "0.17.14"
+# For `HashedConnectionIdGenerator::from_key`, which quinn does not re-export:
+# a restarted endpoint must recognise the connection IDs the one before it
+# issued, or it drops their packets unanswered. The crate under quinn, already
+# in the build; no feature of its own asked for.
+quinn-proto = { version = "0.11.19", default-features = false }
 
 # Async runtime
 tokio = { version = "1.54.1", features = ["full"] }

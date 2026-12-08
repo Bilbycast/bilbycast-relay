@@ -429,10 +429,12 @@ secret) and writes nothing: the process may exit before a rotation's answer
 leaves, and the previous secret would then never be put back in the file.
 
 Up to v0.21.0 the relay listened for SIGINT alone, so SIGTERM killed it with
-every connection open. A relay draws new stateless-reset and connection-ID
-keys each start, so once restarted it could not tell an edge its connection had
-gone either, and every QUIC tunnel through it stayed down until the edges' 25 s
-idle timeout — a two-relay tunnel moved to its other relay only then.
+every connection open. A relay drew new stateless-reset and connection-ID keys
+each start, so once restarted it could not tell an edge its connection had gone
+either, and every QUIC tunnel through it stayed down until the edges' 25 s idle
+timeout — a two-relay tunnel moved to its other relay only then. A relay that
+is killed still closes nothing; what tells its edges then is § A Relay That Did
+Not Stop.
 
 What an edge does with the close is the edge's: one after v0.118.0 connects
 to a tunnel's other relay at once, or, with one relay, to this one after its
@@ -476,9 +478,23 @@ every second, so it finds the relay again within a second of its return; an
 edge whose tunnel has two relays moves by its own rules (§ Liveness, Standby
 and Slot Clearing).
 
-Viewer distribution (if enabled) is not closed: its WHEP sessions, WHIP and QUIC
-ES ingests and HTTP requests end with the process as they did before, and a
-browser's player connects again by its own back-off.
+Viewer distribution (if enabled) is stopped with the relay and closes what it
+holds in the same bound, beside the QUIC close (`distribution::stop_politely`).
+Every WebRTC session it runs — WHEP viewers, WHIP ingests and cascade pulls — is
+sent an RTCP BYE and a DTLS close_notify, so a player, a publisher or a
+cascade's upstream relay ends its session at once and comes back by its own
+back-off, rather than when ICE gives up on this relay some 30 s later. Every
+QUIC ES ingest connection is closed with `CLOSE_SHUTTING_DOWN` and `relay
+shutting down`, as an edge's is, which raises the ingest's own `distribution
+ingest closed` Info event as any end of it does (and the ingest closes the same
+way when distribution stops on its own, since its end cancels the ingest). The
+HTTP listeners stop accepting and answer what they have been asked, and a
+cascade pull still waiting for its upstream's WHEP answer gives up at once.
+Distribution then returns `Ok`, and its watcher (`supervise::watch_distribution`),
+told by the stop that the relay is stopping, raises nothing: no
+`relay_distribution_stopped`, and the capabilities stay as they are until the
+process exits. Up to v0.21.0 distribution was left to the process's exit: its
+sessions ended unannounced, and an ES ingest waited out its 25 s idle timeout.
 
 The bilbycast-portal binary stops on SIGTERM and SIGINT too: it stops taking
 connections and answers the requests in flight for up to the same 2 s (up to
@@ -486,8 +502,57 @@ v0.21.0 SIGTERM killed it mid-request).
 
 Pinned by `server::shutdown_tests`, `shutdown::tests`, `shutdown::run_tests`,
 `tests/shutdown.rs` (the relay binary, sent SIGTERM, exits within `GRACE` and
-1.5 s), `sigterm_stops_the_portal_cleanly` in `tests/portal.rs` and
-`manager::client::rotation_tests::a_relay_that_is_stopping_refuses_a_rotation`.
+1.5 s, closing a QUIC ES ingest too under `viewer-distribution`),
+`sigterm_stops_the_portal_cleanly` in `tests/portal.rs`,
+`manager::client::rotation_tests::a_relay_that_is_stopping_refuses_a_rotation`,
+`distribution::tests::a_stop_waits_for_what_it_closes_for_the_grace_at_most`,
+`a_stopping_distribution_closes_*` in `tests/distribution.rs`,
+`distribution::cascade::tests::a_cancelled_pull_does_not_wait_for_its_upstream_to_answer`
+and `supervise::tests::a_distribution_stopped_with_the_relay_is_not_a_failure`.
+
+### A Relay That Did Not Stop
+
+A relay that is killed — SIGKILL, the OOM killer, a crash, a power cut —
+closes nothing. What tells an edge then is the restarted relay: the edge's next
+packet on its old connection reaches an endpoint that holds no such connection,
+which answers with a QUIC stateless reset (RFC 9000 §10.3), and the connection
+ends on the edge at once. An edge believes a reset only when it carries the
+token it was given for that connection ID, and an endpoint answers only a
+connection ID it recognises as one it could have issued, so both keys must
+outlive the process. Both are derived with HKDF-SHA256 from the node secret the
+relay keeps in its config file (`manager.node_secret`, whether or not the
+manager link is enabled) and from the address the endpoint is bound to
+(`server::EndpointKeys`). Each endpoint has keys of its own — the IPv4 and IPv6
+listeners on `:4433`, and the distribution ingest on `:4486` — because an
+endpoint that shared another's key, but not its connections, would answer
+anybody who sent it a live connection's ID, copied off the wire, with the token
+that ends that connection (RFC 9000 §10.3.2, §21.11). Nothing new is stored
+and nothing is configured. A relay with no node secret (never registered, or
+run without a manager) draws random keys each start, as every relay did up to
+v0.21.0, when the restarted relay dropped an edge's packets unanswered and each
+edge waited out its 25 s idle timeout.
+
+The keys change, and the first start after the change goes without the reset
+(the edges wait out their idle timeout as before), when the relay first
+registers (it had no secret), when the manager rotates its secret
+(`rotate_secret`: the new secret keys the next start), and when a listener
+moves to another address. A reset is not `CLOSE_SHUTTING_DOWN`: an edge takes
+it as any lost connection (`relay_stopping: false` on its `Tunnel disconnected
+from relay` Warning), connects again after its usual second, and does not take
+a refused bind after it for the relay's restart. So under `require_bind_auth:
+true` an edge back before the manager has sent its tunnel's token again meets
+the window above as on the table's v0.118.0 row, or, up to v0.117.0, stays
+`connecting`; up to v0.21.0 the idle timeout hid that after a crash too. **A
+crash cannot be scheduled after the edges' upgrade the way a restart can, so
+upgrade every edge carrying QUIC relay tunnels past v0.117.0 before running a
+relay of this release with `require_bind_auth: true`** at all. The restart onto
+this release resets nothing, because the binary it replaces drew random keys.
+
+Pinned by `server::reset_tests` (a killed relay restarted with its secret
+resets the edge's connection; one with another secret, or none, does not) and
+`tests/shutdown.rs` (`a_relay_killed_and_restarted_resets_every_edge_connection`,
+and under `viewer-distribution`
+`a_relay_killed_and_restarted_resets_every_distribution_ingest_connection`).
 
 ## The Per-Connection Cap
 

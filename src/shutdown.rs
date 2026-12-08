@@ -7,10 +7,12 @@
 //! `TimeoutStopSec=10` in both units under `packaging/`) and an operator with
 //! Ctrl-C (SIGINT). Up to relay v0.21.0 both listened for SIGINT alone, so
 //! SIGTERM killed them where they stood. For the relay that meant no QUIC
-//! connection was closed, and a restarted relay draws new stateless-reset and
-//! connection-ID keys, so it cannot tell an edge afterwards that its connection
-//! has gone: every QUIC tunnel through it was down until the edges' 25 s idle
-//! timeout, and one with two relays moved to the other only then.
+//! connection was closed, and a restarted relay drew new stateless-reset and
+//! connection-ID keys, so it could not tell an edge afterwards that its
+//! connection had gone: every QUIC tunnel through it was down until the edges'
+//! 25 s idle timeout, and one with two relays moved to the other only then. (A
+//! relay with a node secret now keeps those keys, which covers a relay that is
+//! killed: `server::EndpointKeys`.)
 
 use std::future::Future;
 use std::time::Duration;

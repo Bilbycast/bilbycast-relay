@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::es::{EsFrame, MAX_FRAME_BYTES, au_is_idr};
 use super::hub::{DistributionHub, Publisher, StreamEnd};
@@ -78,13 +79,15 @@ pub struct WhipIngestHandle {
 }
 
 /// Accept a WHIP ingest offer, answer it, and spawn the receive loop that
-/// depacketizes media into the hub.
+/// depacketizes media into the hub, on `tasks`, the distribution service's,
+/// which its stop waits for.
 pub async fn create_and_spawn_ingest(
     hub: Arc<DistributionHub>,
     stream_id: String,
     offer_sdp: &str,
     public_ip: Option<IpAddr>,
     parent_cancel: CancellationToken,
+    tasks: &TaskTracker,
 ) -> Result<WhipIngestHandle> {
     let bind_addr = match public_ip {
         Some(ip) => std::net::SocketAddr::new(ip, 0),
@@ -107,11 +110,11 @@ pub async fn create_and_spawn_ingest(
     let loop_cancel = cancel.clone();
     let loop_stream = stream_id.clone();
     let loop_sid = session_id.clone();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         // Cancel our own token however this task ends, a panic included, so
         // the reaper in `whip_ingest_offer` always drops the session record.
         let _cancel_on_exit = loop_cancel.clone().drop_guard();
-        ingest_loop(session, hub, loop_cancel, &loop_stream, &loop_sid).await;
+        ingest_loop(session, hub, loop_cancel, &parent_cancel, &loop_stream, &loop_sid).await;
     });
 
     Ok(WhipIngestHandle { session_id, answer_sdp, cancel })
@@ -238,10 +241,13 @@ impl AuAssembler {
     }
 }
 
+/// `cancel` is this ingest's own token (a `DELETE` fires it), `service` the
+/// distribution service's, whose stop closes the session.
 async fn ingest_loop(
     mut session: WebrtcSession,
     hub: Arc<DistributionHub>,
     cancel: CancellationToken,
+    service: &CancellationToken,
     stream_id: &str,
     session_id: &str,
 ) {
@@ -267,7 +273,7 @@ async fn ingest_loop(
     // The stream ends with this ingest, its viewers with it — unless a newer
     // ingest has taken it from this one (see `Publisher`).
     let publisher = hub.claim(stream_id);
-    republish_from_session(session, &publisher, &cancel, MAX_WHIP_AU_BYTES).await;
+    republish_from_session(session, &publisher, &cancel, service, MAX_WHIP_AU_BYTES).await;
     match publisher.end() {
         StreamEnd::Closed => {
             tracing::info!("WHIP ingest '{session_id}' closed (stream '{stream_id}')");
@@ -290,10 +296,17 @@ async fn ingest_loop(
 /// and the cascade WHEP-client (client role) — both receive WebRTC media and
 /// republish it identically, but for the access-unit cap, `max_au_bytes`:
 /// [`MAX_WHIP_AU_BYTES`] for the one, [`MAX_RTP_AU_BYTES`] for the other.
+///
+/// When `service` — the distribution service's token, which the relay's stop
+/// cancels — has fired, the session is closed on the way out: the peer is
+/// sent an RTCP BYE and a DTLS close_notify, so a WHIP publisher, or a
+/// cascade's upstream relay, ends its session at once rather than when ICE
+/// gives up on this one. A session ended for any other reason is not.
 pub(crate) async fn republish_from_session(
     mut session: WebrtcSession,
     stream: &Publisher<'_>,
     cancel: &CancellationToken,
+    service: &CancellationToken,
     max_au_bytes: usize,
 ) {
     session.drain_pending_events();
@@ -333,6 +346,10 @@ pub(crate) async fn republish_from_session(
     }
 
     asm.finish(stream);
+    if service.is_cancelled() {
+        session.close();
+        session.drain_outputs().await;
+    }
 }
 
 #[cfg(test)]

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The relay binary stopped as systemd stops it, with SIGTERM
-//! (`packaging/bilbycast-relay.service`).
+//! (`packaging/bilbycast-relay.service`), and killed with SIGKILL.
 //!
 //! `server::shutdown_tests` drives the close itself; this is the whole path,
 //! from the signal to the edge being told and the process exiting 0. Up to
 //! v0.21.0 SIGTERM killed the relay with every connection open, and each edge
-//! found out at its 25 s idle timeout.
+//! found out at its 25 s idle timeout. A relay that is killed closes nothing,
+//! and `server::reset_tests` drives what its restart tells the edge instead;
+//! here it is the binary, keyed by the node secret in its config file.
 
 #![cfg(unix)]
 
@@ -65,6 +67,11 @@ impl ServerCertVerifier for AnyCert {
 
 /// An edge's endpoint.
 fn edge() -> Endpoint {
+    client(ALPN_RELAY)
+}
+
+/// A QUIC client endpoint speaking `alpn`.
+fn client(alpn: &[u8]) -> Endpoint {
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -73,7 +80,7 @@ fn edge() -> Endpoint {
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AnyCert))
     .with_no_client_auth();
-    crypto.alpn_protocols = vec![ALPN_RELAY.to_vec()];
+    crypto.alpn_protocols = vec![alpn.to_vec()];
     let config = ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
     ));
@@ -93,6 +100,39 @@ impl Drop for Relay {
 }
 
 impl Relay {
+    /// The relay binary with `config`, run in `dir`, once its REST API on
+    /// `api` takes connections. The relay listens for a stop before it binds
+    /// anything, so a relay that answers there is one that hears SIGTERM.
+    fn start(dir: &std::path::Path, config: &serde_json::Value, api: std::net::SocketAddr) -> Self {
+        let path = dir.join("relay.json");
+        std::fs::write(&path, config.to_string()).unwrap();
+        let mut relay = Relay(
+            Command::new(env!("CARGO_BIN_EXE_bilbycast-relay"))
+                .arg("--config")
+                .arg(&path)
+                .current_dir(dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(api).is_err() {
+            if let Some(status) = relay.0.try_wait().unwrap() {
+                panic!("the relay did not start: {status}");
+            }
+            assert!(Instant::now() < until, "the relay did not listen");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        relay
+    }
+
+    /// Send the process `signal`.
+    fn signal(&self, signal: &str) {
+        let pid = self.0.id().to_string();
+        assert!(Command::new("kill").args([signal, &pid]).status().unwrap().success());
+    }
+
     /// The process's exit, by `until`.
     fn exits_by(&mut self, until: Instant) -> std::process::ExitStatus {
         loop {
@@ -154,6 +194,182 @@ async fn sigterm_closes_every_edge_connection_and_exits_0() {
     // Within the grace, and well within it with nothing half made: the closed
     // connection is drained in a few round trips.
     let by = killed + bilbycast_relay::shutdown::GRACE + Duration::from_millis(1500);
+    let status = tokio::task::spawn_blocking(move || relay.exits_by(by)).await.unwrap();
+    assert!(status.success(), "{status}");
+}
+
+/// A free loopback UDP port and a free loopback TCP port.
+fn free_ports() -> (std::net::SocketAddr, std::net::SocketAddr) {
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    (udp, tcp)
+}
+
+/// A relay that was killed — no close reaches its edges — and is started again
+/// with the node secret in its config file ends each edge's connection at the
+/// edge's first packet to it, with a stateless reset, so the edge connects
+/// again at once (`server::EndpointKeys`). The manager link need not be
+/// enabled: the secret is what keys it. Up to v0.21.0 the restarted relay drew
+/// new keys and dropped the packet unanswered, and the edge waited out its
+/// 25 s idle timeout.
+#[tokio::test]
+async fn a_relay_killed_and_restarted_resets_every_edge_connection() {
+    let (quic, api) = free_ports();
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::json!({
+        "quic_addrs": [quic.to_string()],
+        "api_addrs": [api.to_string()],
+        "udp_relay_enabled": false,
+        "manager": {
+            "enabled": false,
+            "urls": [],
+            "node_id": "relay-1",
+            "node_secret": "a-secret-the-manager-issued",
+        },
+    });
+    let mut relay = Relay::start(dir.path(), &config, api);
+    let endpoint = edge();
+    let conn = tokio::time::timeout(Duration::from_secs(20), endpoint.connect(quic, "relay").unwrap())
+        .await
+        .expect("the relay did not answer")
+        .unwrap();
+
+    relay.signal("-KILL");
+    let killed = relay.exits_by(Instant::now() + Duration::from_secs(5));
+    assert!(!killed.success(), "{killed}");
+    let _restarted = Relay::start(dir.path(), &config, api);
+
+    let restarted = Instant::now();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"anyone there?").await.unwrap();
+    let why = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("the edge's connection outlived the relay that held it");
+    assert!(matches!(why, ConnectionError::Reset), "{why:?}");
+    assert!(restarted.elapsed() < Duration::from_secs(5));
+}
+
+/// The distribution ingest's endpoint is keyed by the node secret too, for its
+/// own address: a QUIC ES ingest connection through a relay that was killed
+/// and started again is reset at its next packet.
+#[cfg(feature = "viewer-distribution")]
+#[tokio::test]
+async fn a_relay_killed_and_restarted_resets_every_distribution_ingest_connection() {
+    use bilbycast_relay::distribution::ingest::{ALPN_DISTRIBUTION, IngestHello, encode_hello};
+
+    let (quic, api) = free_ports();
+    let (ingest, http) = free_ports();
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::json!({
+        "quic_addrs": [quic.to_string()],
+        "api_addrs": [api.to_string()],
+        "udp_relay_enabled": false,
+        "manager": {
+            "enabled": false,
+            "urls": [],
+            "node_id": "relay-1",
+            "node_secret": "a-secret-the-manager-issued",
+        },
+        "distribution": {
+            "enabled": true,
+            "http_addrs": [http.to_string()],
+            "ingest_addrs": [ingest.to_string()],
+            "origin_storage_dir": dir.path().join("origin").display().to_string(),
+            "require_ingest_token": false,
+        },
+    });
+    let distributing = |relay: &mut Relay| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(http).is_err() {
+            assert!(relay.0.try_wait().unwrap().is_none(), "the relay exited");
+            assert!(Instant::now() < until, "distribution did not listen");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut relay = Relay::start(dir.path(), &config, api);
+    distributing(&mut relay);
+    let endpoint = client(ALPN_DISTRIBUTION);
+    let conn = tokio::time::timeout(
+        Duration::from_secs(20),
+        endpoint.connect(ingest, "bilbycast-distribution").unwrap(),
+    )
+    .await
+    .expect("the ingest did not answer")
+    .unwrap();
+    let mut uni = conn.open_uni().await.unwrap();
+    let hello = IngestHello { v: 1, stream: "show".into(), token: None, has_audio: false };
+    uni.write_all(&encode_hello(&hello)).await.unwrap();
+
+    relay.signal("-KILL");
+    let killed = relay.exits_by(Instant::now() + Duration::from_secs(5));
+    assert!(!killed.success(), "{killed}");
+    let mut restarted = Relay::start(dir.path(), &config, api);
+    distributing(&mut restarted);
+
+    let since = Instant::now();
+    uni.write_all(&[0xff]).await.unwrap();
+    let why = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("the ingest's connection outlived the relay that held it");
+    assert!(matches!(why, ConnectionError::Reset), "{why:?}");
+    assert!(since.elapsed() < Duration::from_secs(5));
+}
+
+/// With viewer distribution on, SIGTERM also closes each QUIC ES ingest
+/// connection with `CLOSE_SHUTTING_DOWN`, and the relay still exits 0 inside
+/// the same bound. Up to v0.21.0 distribution was left to the process's exit,
+/// and an ingest client waited out its 25 s idle timeout.
+#[cfg(feature = "viewer-distribution")]
+#[tokio::test]
+async fn sigterm_closes_every_distribution_ingest_connection_and_exits_0() {
+    use bilbycast_relay::distribution::ingest::{ALPN_DISTRIBUTION, IngestHello, encode_hello};
+
+    let (quic, api) = free_ports();
+    let (ingest, http) = free_ports();
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::json!({
+        "quic_addrs": [quic.to_string()],
+        "api_addrs": [api.to_string()],
+        "udp_relay_enabled": false,
+        "distribution": {
+            "enabled": true,
+            "http_addrs": [http.to_string()],
+            "ingest_addrs": [ingest.to_string()],
+            "origin_storage_dir": dir.path().join("origin").display().to_string(),
+            "require_ingest_token": false,
+        },
+    });
+    let mut relay = Relay::start(dir.path(), &config, api);
+    let until = Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(http).is_err() {
+        assert!(Instant::now() < until, "distribution did not listen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let endpoint = client(ALPN_DISTRIBUTION);
+    let conn = tokio::time::timeout(
+        Duration::from_secs(20),
+        endpoint.connect(ingest, "bilbycast-distribution").unwrap(),
+    )
+    .await
+    .expect("the ingest did not answer")
+    .unwrap();
+    let mut uni = conn.open_uni().await.unwrap();
+    let hello = IngestHello { v: 1, stream: "show".into(), token: None, has_audio: false };
+    uni.write_all(&encode_hello(&hello)).await.unwrap();
+
+    let stopped = Instant::now();
+    relay.signal("-TERM");
+    let why = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("the ingest was not told that the relay stops");
+    match why {
+        ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, VarInt::from_u32(CLOSE_SHUTTING_DOWN));
+            assert_eq!(&close.reason[..], RELAY_SHUTTING_DOWN);
+        }
+        other => panic!("{other:?}"),
+    }
+    let by = stopped + bilbycast_relay::shutdown::GRACE + Duration::from_millis(1500);
     let status = tokio::task::spawn_blocking(move || relay.exits_by(by)).await.unwrap();
     assert!(status.success(), "{status}");
 }

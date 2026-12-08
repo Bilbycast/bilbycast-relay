@@ -29,6 +29,7 @@ impl QuicServer {
     /// Bind every listener, or none.
     pub fn bind(config: &RelayConfig) -> Result<Self> {
         let server_config = build_server_config(config)?;
+        let keys = EndpointKeys::of(config);
         let bind_entries = config.effective_quic_addrs();
         if bind_entries.is_empty() {
             anyhow::bail!("quic listener address list resolved to empty");
@@ -43,7 +44,7 @@ impl QuicServer {
             let runtime = quinn::default_runtime()
                 .context("no compatible async runtime found for quinn")?;
             let endpoint = quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
+                keys.endpoint_config(&udp_socket)?,
                 Some(server_config.clone()),
                 udp_socket,
                 runtime,
@@ -96,9 +97,12 @@ impl QuicServer {
 /// The CONNECTION_CLOSE goes to each edge at once. What is waited for is quinn
 /// holding each closed connection for three probe timeouts, to send the close
 /// again to an edge that did not hear it. Without the close, a restarted relay
-/// — which draws new stateless-reset and connection-ID keys — cannot tell an
-/// edge that its connection has gone, and every QUIC tunnel through it was down
-/// until the edges' 25 s idle timeout.
+/// with no node secret — which draws new stateless-reset and connection-ID keys
+/// ([`EndpointKeys`]) — cannot tell an edge that its connection has gone, and
+/// every QUIC tunnel through it was down until the edges' 25 s idle timeout.
+///
+/// The distribution ingest's endpoints are closed here too, when distribution
+/// stops (`distribution::ingest::run_ingest`).
 pub async fn close(endpoints: &[quinn::Endpoint], within: Duration) {
     let code = quinn::VarInt::from_u32(CLOSE_SHUTTING_DOWN);
     for endpoint in endpoints {
@@ -107,6 +111,104 @@ pub async fn close(endpoints: &[quinn::Endpoint], within: Duration) {
     let idle = futures_util::future::join_all(endpoints.iter().map(|e| e.wait_idle()));
     if tokio::time::timeout(within, idle).await.is_err() {
         tracing::info!("QUIC connections still closing after {within:?}, stopping anyway");
+    }
+}
+
+/// The keys behind what a QUIC endpoint of this relay answers a packet for a
+/// connection it does not hold: the stateless-reset key (RFC 9000 §10.3), and
+/// the key it recognises its own connection IDs by.
+///
+/// quinn draws both at random for each endpoint (`EndpointConfig::default`).
+/// So a relay that crashed or was killed — SIGKILL, the OOM killer, a power
+/// cut, anything that skips the close of § Stopping — came back unable either
+/// to recognise the connection IDs it had issued or to sign a reset an edge
+/// would accept, and every edge's connection through it waited out the 25 s
+/// idle timeout. Derived with HKDF-SHA256 from the node secret the relay keeps
+/// in its config file, both are the same after a restart, and an edge's
+/// connection ends at its first packet to the restarted endpoint.
+///
+/// Each endpoint's keys are its own, derived for the address it is bound to.
+/// An endpoint that shared another's key, but not its connections, would
+/// answer anybody who sent it a live connection's ID — copied off the wire —
+/// with the token that ends that connection (RFC 9000 §10.3.2, §21.11). So the
+/// IPv4 and IPv6 listeners on `:4433` and the distribution ingest on `:4486`
+/// each answer only for themselves, as they did with random keys. A relay with no node secret (never registered, or run without a
+/// manager) keeps random keys. A rotated secret, or a listener moved to another
+/// address, changes the keys at the next start, so that one restart goes
+/// without the reset.
+#[derive(Clone)]
+pub struct EndpointKeys {
+    /// HKDF-SHA256 extract of the node secret, or `None` without one.
+    secret: Option<ring::hkdf::Prk>,
+}
+
+/// HKDF `info` prefixes, one per key, each followed by the endpoint's bound
+/// address. Changing one changes the key, which costs one restart the reset.
+const RESET_KEY_INFO: &[u8] = b"bilbycast-relay quic stateless-reset v1 ";
+const CID_KEY_INFO: &[u8] = b"bilbycast-relay quic connection-id v1 ";
+
+/// An HKDF output length, for the connection-ID key (`u64`).
+struct OutputLen(usize);
+
+impl ring::hkdf::KeyType for OutputLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+impl EndpointKeys {
+    /// The keys of a relay whose node secret is `node_secret`.
+    pub fn new(node_secret: Option<&str>) -> Self {
+        let secret = node_secret.filter(|s| !s.is_empty()).map(|s| {
+            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(s.as_bytes())
+        });
+        Self { secret }
+    }
+
+    /// The keys of a relay started with `config`: from the node secret in its
+    /// `manager` block, whether or not the manager link is enabled.
+    pub fn of(config: &RelayConfig) -> Self {
+        Self::new(config.manager.as_ref().and_then(|m| m.node_secret.as_deref()))
+    }
+
+    /// The configuration for an endpoint on `socket`.
+    pub fn endpoint_config(&self, socket: &std::net::UdpSocket) -> Result<quinn::EndpointConfig> {
+        let bound = socket.local_addr().context("QUIC socket address")?;
+        let (Some(reset_key), Some(cid_key)) = (self.reset_key(bound), self.cid_key(bound)) else {
+            return Ok(quinn::EndpointConfig::default());
+        };
+        let mut config = quinn::EndpointConfig::new(Arc::new(reset_key));
+        // quinn's own generator, given a key rather than drawing one: the
+        // restarted endpoint answers only a connection ID its predecessor
+        // could have issued, and drops anything else unanswered.
+        config.cid_generator(move || {
+            Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(cid_key))
+        });
+        Ok(config)
+    }
+
+    /// The stateless-reset key of an endpoint bound to `bound`.
+    fn reset_key(&self, bound: std::net::SocketAddr) -> Option<ring::hmac::Key> {
+        let bound = bound.to_string();
+        let info = [RESET_KEY_INFO, bound.as_bytes()];
+        let okm = self
+            .secret
+            .as_ref()?
+            .expand(&info, ring::hmac::HMAC_SHA256)
+            .expect("HKDF-SHA256 gives 32 bytes");
+        Some(ring::hmac::Key::from(okm))
+    }
+
+    /// The connection-ID key of an endpoint bound to `bound`.
+    fn cid_key(&self, bound: std::net::SocketAddr) -> Option<u64> {
+        let bound = bound.to_string();
+        let mut key = [0u8; 8];
+        self.secret
+            .as_ref()?
+            .expand(&[CID_KEY_INFO, bound.as_bytes()], OutputLen(key.len()))
+            .and_then(|okm| okm.fill(&mut key))
+            .expect("HKDF-SHA256 gives 8 bytes");
+        Some(u64::from_le_bytes(key))
     }
 }
 
@@ -393,5 +495,181 @@ mod shutdown_tests {
             panic!("{}", event.message);
         }
         drop(endpoints);
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+    use crate::config::ManagerConfig;
+    use crate::protocol::{write_message, EdgeMessage};
+    use crate::session::test_relay::edge;
+    use quinn_proto::ConnectionIdGenerator;
+    use rustls::pki_types::CertificateDer;
+    use std::net::SocketAddr;
+    use tokio::time::timeout;
+
+    /// A relay bound to `addr`, whose node secret is `node_secret`, with the
+    /// certificate in `dir`: the same certificate for every relay given the
+    /// same `dir`, as a packaged relay's is across restarts.
+    fn config(dir: &std::path::Path, addr: SocketAddr, node_secret: Option<&str>) -> RelayConfig {
+        let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
+        if !cert_path.exists() {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+            std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+        }
+        RelayConfig {
+            quic_addrs: Some(vec![addr.to_string()]),
+            tls_cert_path: Some(cert_path.display().to_string()),
+            tls_key_path: Some(key_path.display().to_string()),
+            // A relay run without its manager link still keeps its secret.
+            manager: Some(ManagerConfig {
+                enabled: false,
+                urls: Vec::new(),
+                accept_self_signed_cert: false,
+                cert_fingerprint: None,
+                registration_token: None,
+                node_id: Some("relay-1".into()),
+                node_secret: node_secret.map(str::to_owned),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn certificate(dir: &std::path::Path) -> CertificateDer<'static> {
+        let pem = std::fs::read(dir.join("cert.pem")).unwrap();
+        rustls_pemfile::certs(&mut &pem[..]).next().unwrap().unwrap()
+    }
+
+    fn context() -> Arc<SessionContext> {
+        let (events, _) = crate::manager::event_channel();
+        create_session_context(Arc::new(RelayStats::new()), events, false, 64, 100)
+    }
+
+    /// Run a relay with `config` on a runtime of its own, connect an edge to
+    /// it, and then kill it: its runtime is dropped with the connection open,
+    /// so no CONNECTION_CLOSE leaves, as when the process is killed. Then start
+    /// a relay with `restarted` on the same address, and send it the edge's
+    /// next packet. What ends the edge's connection, if anything does within
+    /// `within`.
+    async fn killed_and_restarted(
+        dir: &std::path::Path,
+        config: RelayConfig,
+        restarted: RelayConfig,
+        within: Duration,
+    ) -> Option<quinn::ConnectionError> {
+        let server = QuicServer::bind(&config).unwrap();
+        let addr = server.local_addrs()[0];
+        let (kill, killed) = tokio::sync::oneshot::channel::<()>();
+        let relay = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                // Ends on the kill with the server's future dropped
+                // unfinished: nothing it holds is polled again.
+                tokio::select! {
+                    _ = server.run(context(), std::future::pending()) => {}
+                    _ = killed => {}
+                }
+            });
+            drop(runtime);
+        });
+
+        let (_endpoint, conn, mut control, _recv) = edge(addr, &certificate(dir), 100).await;
+        write_message(&mut control, &EdgeMessage::Ping).await.unwrap();
+        kill.send(()).unwrap();
+        relay.join().unwrap();
+
+        // The address is free again: the killed relay's socket went with it.
+        let restarted = QuicServer::bind(&RelayConfig {
+            quic_addrs: Some(vec![addr.to_string()]),
+            ..restarted
+        })
+        .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn(restarted.run(context(), async {
+            let _ = stopped.await;
+        }));
+
+        write_message(&mut control, &EdgeMessage::Ping).await.unwrap();
+        let ended = timeout(within, conn.closed()).await.ok();
+        let _ = stop.send(());
+        run.await.unwrap();
+        ended
+    }
+
+    /// A relay that was killed — SIGKILL, the OOM killer, a power cut: no
+    /// close reaches its edges — and comes back on the same address with the
+    /// same node secret ends each edge's connection at the edge's first
+    /// packet to it, with a stateless reset, so the edge connects again at
+    /// once. Up to v0.21.0 the restarted relay drew new keys, dropped the
+    /// packet unanswered, and the edge waited out its 25 s idle timeout.
+    #[tokio::test]
+    async fn a_killed_relay_restarted_with_its_secret_resets_its_edges_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "127.0.0.1:0".parse().unwrap(), Some("s3cret"));
+        let ended =
+            killed_and_restarted(dir.path(), config.clone(), config, Duration::from_secs(3)).await;
+        assert!(
+            matches!(ended, Some(quinn::ConnectionError::Reset)),
+            "the edge's connection was not reset: {ended:?}"
+        );
+    }
+
+    /// The reset is the relay's own: a relay with another secret, or none,
+    /// cannot end a connection it did not hold, and the edge's packet goes
+    /// unanswered. This is also what shows that the killed relay sent no
+    /// close the restarted one could be credited with.
+    #[tokio::test]
+    async fn a_relay_with_another_secret_does_not_reset_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        for (secret, restarted) in [
+            (Some("s3cret"), Some("another")),
+            (Some("s3cret"), None),
+            (None, None),
+        ] {
+            let ended = killed_and_restarted(
+                dir.path(),
+                config(dir.path(), any, secret),
+                config(dir.path(), any, restarted),
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(ended.is_none(), "{secret:?} then {restarted:?}: {ended:?}");
+        }
+    }
+
+    /// The keys are the secret's and the address's: the same for both after a
+    /// restart, another for another secret or address, and quinn's random
+    /// ones with no secret (an empty one is none).
+    #[test]
+    fn the_keys_follow_the_secret_and_the_address() {
+        let a: SocketAddr = "0.0.0.0:4433".parse().unwrap();
+        let b: SocketAddr = "[::]:4433".parse().unwrap();
+        let tag = |keys: &EndpointKeys, at: SocketAddr| {
+            keys.reset_key(at).map(|k| ring::hmac::sign(&k, b"cid").as_ref().to_vec())
+        };
+        let one = EndpointKeys::new(Some("s3cret"));
+        assert_eq!(tag(&one, a), tag(&EndpointKeys::new(Some("s3cret")), a));
+        assert_eq!(one.cid_key(a), EndpointKeys::new(Some("s3cret")).cid_key(a));
+        assert!(tag(&one, a).is_some());
+        assert_ne!(tag(&one, a), tag(&one, b));
+        assert_ne!(one.cid_key(a), one.cid_key(b));
+        assert_ne!(tag(&one, a), tag(&EndpointKeys::new(Some("another")), a));
+        assert_ne!(one.cid_key(a), EndpointKeys::new(Some("another")).cid_key(a));
+        for none in [EndpointKeys::new(None), EndpointKeys::new(Some(""))] {
+            assert!(tag(&none, a).is_none());
+            assert!(none.cid_key(a).is_none());
+        }
+
+        // A connection ID one generator issued, the next with that key
+        // recognises, and one with another key does not.
+        let mut issued = quinn_proto::HashedConnectionIdGenerator::from_key(one.cid_key(a).unwrap());
+        let cid = issued.generate_cid();
+        let again = quinn_proto::HashedConnectionIdGenerator::from_key(one.cid_key(a).unwrap());
+        assert!(again.validate(&cid).is_ok());
+        let other = quinn_proto::HashedConnectionIdGenerator::from_key(one.cid_key(b).unwrap());
+        assert!(other.validate(&cid).is_err());
     }
 }

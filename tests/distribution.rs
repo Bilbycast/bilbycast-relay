@@ -13,6 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use quinn::{ClientConfig, Endpoint, TransportConfig};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use bilbycast_relay::config::DistributionConfig;
 use bilbycast_relay::distribution_control::{DistributionControl, RuntimeDistConfig};
@@ -24,6 +25,7 @@ use bilbycast_relay::distribution::ingest::{
 use bilbycast_relay::distribution::origin::{OriginConfig, OriginStore};
 use bilbycast_relay::distribution::token;
 use bilbycast_relay::manager::events::event_channel;
+use bilbycast_relay::server::EndpointKeys;
 
 fn idr_au() -> Bytes {
     Bytes::from_static(&[
@@ -567,6 +569,7 @@ async fn whep_viewer_receives_encrypted_media_end_to_end() {
         &offer_sdp,
         Some(lo),
         cancel.clone(),
+        &TaskTracker::new(),
         whep_events,
     )
     .await
@@ -627,6 +630,7 @@ async fn whip_ingest_depacketizes_h264_into_hub() {
         &offer,
         Some(lo),
         cancel.clone(),
+        &TaskTracker::new(),
     )
     .await
     .expect("WHIP ingest setup");
@@ -840,6 +844,7 @@ async fn whep_viewer_receives_whole_h264_access_units_it_can_start_decoding_on()
         &offer_sdp,
         Some(lo),
         cancel.clone(),
+        &TaskTracker::new(),
         whep_events,
     )
     .await
@@ -987,6 +992,7 @@ async fn a_whep_viewer_is_sent_no_h264_filler() {
         &offer_sdp,
         Some(lo),
         cancel.clone(),
+        &TaskTracker::new(),
         whep_events,
     )
     .await
@@ -1111,6 +1117,7 @@ async fn a_whep_viewer_is_sent_a_main_stream_on_its_main_pt() {
         &offer_sdp,
         Some(lo),
         cancel.clone(),
+        &TaskTracker::new(),
         whep_events,
     )
     .await
@@ -1192,6 +1199,7 @@ async fn parameter_sets_past_the_stap_a_budget_never_reach_a_viewer() {
         &h264_only(&offer_sdp),
         Some(lo),
         cancel.clone(),
+        &TaskTracker::new(),
         whep_events,
     )
     .await
@@ -1283,6 +1291,7 @@ async fn whip_ingest_publishes_whole_h264_access_units_and_flags_every_idr() {
         &offer,
         Some(lo),
         cancel.clone(),
+        &TaskTracker::new(),
     )
     .await
     .expect("WHIP ingest setup");
@@ -1675,7 +1684,7 @@ async fn cascade_pulls_upstream_whep_and_republishes() {
     };
     let casc_hub = down_hub.clone();
     let casc_cancel = cancel.clone();
-    tokio::spawn(async move { cascade::run_cascade(casc_hub, source, Some(lo), casc_cancel).await; });
+    tokio::spawn(async move { cascade::run_cascade(casc_hub, source, Some(lo), casc_cancel.clone(), casc_cancel).await; });
 
     // A keyframe access unit must reach the DOWNSTREAM hub, having traversed:
     // publisher -> upstream hub -> upstream WHEP viewer (SRTP) -> cascade client
@@ -4688,6 +4697,7 @@ async fn run_distribution_names_an_unusable_origin_root_and_cancels() {
             cancel.clone(),
             events,
             Arc::new(bilbycast_relay::stats::RelayStats::new()),
+            EndpointKeys::new(None),
         ),
     )
     .await
@@ -4726,6 +4736,7 @@ async fn run_distribution_names_a_listener_it_cannot_bind_and_cancels() {
             cancel.clone(),
             events,
             Arc::new(bilbycast_relay::stats::RelayStats::new()),
+            EndpointKeys::new(None),
         ),
     )
     .await
@@ -4758,6 +4769,7 @@ async fn run_distribution_returns_ok_when_cancelled() {
         cancel.clone(),
         events,
         Arc::new(bilbycast_relay::stats::RelayStats::new()),
+        EndpointKeys::new(None),
     ));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!run.is_finished(), "a healthy subsystem keeps running");
@@ -4767,4 +4779,221 @@ async fn run_distribution_returns_ok_when_cancelled() {
         .expect("returns promptly")
         .unwrap()
         .expect("a requested shutdown is not an error");
+}
+
+/// `run_distribution` as the relay runs it, on loopback, pulling `cascade`:
+/// its HTTP address, its QUIC ingest address, its hub and its task, once its
+/// HTTP listener takes connections.
+async fn distribution_on_loopback(
+    cancel: &CancellationToken,
+    origin: &std::path::Path,
+    cascade: Vec<bilbycast_relay::config::CascadeSource>,
+) -> (
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    Arc<DistributionHub>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    // Free ports, for listeners it binds itself.
+    let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let ingest = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let cfg = DistributionConfig {
+        origin_storage_dir: Some(origin.join("origin").display().to_string()),
+        http_addrs: Some(vec![http.to_string()]),
+        ingest_addrs: Some(vec![ingest.to_string()]),
+        require_viewer_token: false,
+        require_ingest_token: false,
+        ..Default::default()
+    };
+    let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let control = DistributionControl::new(RuntimeDistConfig::from_config(&cfg, Some(lo)), cascade);
+    let (events, _) = event_channel();
+    let hub = Arc::new(DistributionHub::new());
+    let run = tokio::spawn(bilbycast_relay::distribution::run_distribution(
+        cfg,
+        control,
+        hub.clone(),
+        cancel.clone(),
+        events,
+        Arc::new(bilbycast_relay::stats::RelayStats::new()),
+        EndpointKeys::new(None),
+    ));
+    let listening = tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(http).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(listening.is_ok(), "the distribution HTTP listener did not come up");
+    (http, ingest, hub, run)
+}
+
+/// Publish a decodable stream into `hub` as `stream` — a frame every 33 ms, an
+/// IDR every `GOP` — until `stop` fires: an ingest the distribution service
+/// does not hold, which its stop does not end.
+fn feed(
+    hub: Arc<DistributionHub>,
+    stream: &'static str,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let publisher = hub.claim(stream);
+        let mut tick = tokio::time::interval(Duration::from_millis(33));
+        for k in 0u64.. {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tick.tick() => publisher.publish(EsFrame::video(
+                    k * FRAME_90K,
+                    Bytes::from(decodable_frame(k)),
+                    k.is_multiple_of(GOP),
+                )),
+            }
+        }
+        let _ = publisher.end();
+    })
+}
+
+/// The relay's stop cancels the distribution service, which closes what it
+/// holds before it returns, within `shutdown::GRACE`: a WHEP viewer's session
+/// and a WHIP publisher's end `Closed` (the relay sent each an RTCP BYE and a
+/// DTLS close_notify), a QUIC ES ingest's connection is closed with
+/// `CLOSE_SHUTTING_DOWN`, and the HTTP listener takes no more connections.
+/// It returns once it has closed them. The viewer watches a stream the test
+/// feeds into the hub, which the stop leaves open, so that only the stop can
+/// be what ends it.
+///
+/// Up to v0.21.0 the service returned at once and left all of it to the
+/// process's exit: the viewer and the publisher found out when ICE gave up on
+/// the relay, some 30 s later, and the ingest at its 25 s idle timeout.
+#[tokio::test]
+async fn a_stopping_distribution_closes_its_sessions_and_its_ingest_in_time() {
+    use bilbycast_relay::distribution::webrtc::session::SessionEnd;
+    use bilbycast_relay::protocol::{CLOSE_SHUTTING_DOWN, RELAY_SHUTTING_DOWN};
+    use std::sync::atomic::AtomicU64;
+
+    let origin = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let (http_addr, ingest_addr, hub, run) =
+        distribution_on_loopback(&cancel, origin.path(), Vec::new()).await;
+
+    let feeding = CancellationToken::new();
+    let feeder = feed(hub.clone(), "live", feeding.clone());
+    let mut viewer = watch(http_addr, "live").await;
+
+    let (publisher, _) = whip_publisher(http_addr, "pub").await;
+    let pushing = CancellationToken::new();
+    let pusher = spawn_pusher(publisher, Arc::new(AtomicU64::new(0)), pushing.clone());
+    assert!(eventually(Duration::from_secs(5), || hub.get("pub").is_some()).await);
+    pushing.cancel();
+    let mut publisher = pusher.await.unwrap();
+
+    let client = make_ingest_client();
+    let conn = client
+        .connect(ingest_addr, "bilbycast-distribution")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut uni = conn.open_uni().await.unwrap();
+    uni.write_all(&encode_hello(&IngestHello {
+        v: 1,
+        stream: "es".into(),
+        token: None,
+        has_audio: false,
+    }))
+    .await
+    .unwrap();
+    uni.write_all(&encode_frame(&EsFrame::video(0, idr_au(), true))).await.unwrap();
+    assert!(eventually(Duration::from_secs(5), || hub.get("es").is_some()).await);
+
+    let since = std::time::Instant::now();
+    cancel.cancel();
+    let grace = bilbycast_relay::shutdown::GRACE + Duration::from_millis(500);
+    tokio::time::timeout(grace, run)
+        .await
+        .expect("the service did not return within its grace")
+        .unwrap()
+        .expect("a requested stop is not an error");
+    assert!(since.elapsed() < grace, "{:?}", since.elapsed());
+    // It returns once it has closed them.
+    assert!(
+        conn.close_reason().is_some(),
+        "the service returned before it closed its ingest's connections"
+    );
+    assert_eq!(hub.get("live").map(|s| s.viewer_count()), Some(0));
+    assert!(
+        tokio::net::TcpStream::connect(http_addr).await.is_err(),
+        "the HTTP listener still takes connections"
+    );
+
+    assert!(
+        ends_within(&mut viewer, Duration::from_secs(3)).await,
+        "the viewer was not told that the relay stops"
+    );
+    assert_eq!(viewer.end(), Some(SessionEnd::Closed), "the relay closed it");
+    assert!(
+        ends_within(&mut publisher, Duration::from_secs(3)).await,
+        "the publisher was not told that the relay stops"
+    );
+    assert_eq!(publisher.end(), Some(SessionEnd::Closed), "the relay closed it");
+    let why = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("the ingest's connection was not closed");
+    match why {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, quinn::VarInt::from_u32(CLOSE_SHUTTING_DOWN));
+            assert_eq!(&close.reason[..], RELAY_SHUTTING_DOWN);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    feeding.cancel();
+    feeder.await.unwrap();
+}
+
+/// A cascade pull closes its upstream session when its relay stops, so the
+/// upstream relay drops the session and gives its per-IP viewer slot back at
+/// once. Up to v0.21.0 the upstream held both until ICE gave up on the pull,
+/// about 30 s.
+#[tokio::test]
+async fn a_stopping_distribution_closes_its_cascade_pulls_upstream_session() {
+    use bilbycast_relay::config::CascadeSource;
+
+    let up_cancel = CancellationToken::new();
+    let (up, up_addr, _up_events) = serve_distribution(8, &up_cancel).await;
+    let feeding = CancellationToken::new();
+    let feeder = feed(up.hub.clone(), "big", feeding.clone());
+
+    let origin = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let source = CascadeSource {
+        upstream_whep_url: format!("http://{up_addr}/whep/big"),
+        local_stream: "regional".to_string(),
+        token: None,
+    };
+    let (_, _, hub, run) = distribution_on_loopback(&cancel, origin.path(), vec![source]).await;
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            up.sessions.len() == 1 && hub.get("regional").is_some_and(|s| s.keyframe().is_some())
+        })
+        .await,
+        "the pull did not connect and republish"
+    );
+    assert_eq!(held(&up), 1);
+
+    let since = std::time::Instant::now();
+    cancel.cancel();
+    assert!(
+        eventually(Duration::from_secs(3), || up.sessions.is_empty() && held(&up) == 0).await,
+        "the upstream still holds the pull's session after {:?}",
+        since.elapsed()
+    );
+    tokio::time::timeout(bilbycast_relay::shutdown::GRACE + Duration::from_millis(500), run)
+        .await
+        .expect("the service did not return within its grace")
+        .unwrap()
+        .expect("a requested stop is not an error");
+
+    feeding.cancel();
+    feeder.await.unwrap();
+    up_cancel.cancel();
 }

@@ -17,7 +17,8 @@
 //! error, an unexpected return, or a panic — the watcher logs it, records it
 //! on [`RelayStats`] (which withdraws the subsystem's capability from the
 //! manager health payload and reports it on `/health`), and raises a Critical
-//! event, and the relay carries on.
+//! event, and the relay carries on. Distribution ending because the relay is
+//! stopping, which stops it too, is not reported ([`watch_distribution`]).
 //!
 //! Distribution is not restarted in-process: the origin hands its drop queue
 //! over once (`DistributionControl::drop_rx`), so a second run would silently
@@ -33,7 +34,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::config::RelayConfig;
 use crate::manager::events::{category, EventSender, EventSeverity};
@@ -50,7 +52,12 @@ pub const UDP_BIND_RETRY_MAX: Duration = Duration::from_secs(60);
 /// An `Ok(())` is still a stop — neither subsystem returns while it is
 /// serving — so it is reported as one rather than treated as success.
 pub async fn exit_reason(handle: JoinHandle<anyhow::Result<()>>) -> String {
-    match handle.await {
+    describe(handle.await)
+}
+
+/// [`exit_reason`] of a task's end.
+fn describe(ended: Result<anyhow::Result<()>, JoinError>) -> String {
+    match ended {
         Ok(Ok(())) => "the subsystem returned without an error".to_string(),
         Ok(Err(e)) => format!("{e:#}"),
         Err(join) if join.is_panic() => {
@@ -109,14 +116,25 @@ pub fn udp_relay_stopped(stats: &RelayStats, events: &EventSender, reason: &str)
 }
 
 /// Watch the viewer-distribution task; see the module docs.
+///
+/// A relay that stops stops the subsystem too, which closes its sessions and
+/// listeners and returns `Ok` (`docs/ARCHITECTURE.md` § Stopping). That
+/// return, once `stop` says the relay is stopping, is not a failure: it is
+/// logged and nothing else. Anything else the task ends with is reported, as
+/// before.
 pub fn watch_distribution(
     handle: JoinHandle<anyhow::Result<()>>,
+    stop: watch::Receiver<bool>,
     stats: Arc<RelayStats>,
     events: EventSender,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let reason = exit_reason(handle).await;
-        distribution_stopped(&stats, &events, &reason);
+        let ended = handle.await;
+        if matches!(ended, Ok(Ok(()))) && *stop.borrow() {
+            tracing::info!("viewer-distribution subsystem stopped with the relay");
+            return;
+        }
+        distribution_stopped(&stats, &events, &describe(ended));
     })
 }
 
@@ -218,7 +236,8 @@ mod tests {
         assert!(stats.distribution_snapshot().is_some());
 
         let h = tokio::spawn(async { Err(anyhow::anyhow!("bind failed")) });
-        watch_distribution(h, stats.clone(), events).await.unwrap();
+        let (_stop, running) = watch::channel(false);
+        watch_distribution(h, running, stats.clone(), events).await.unwrap();
 
         assert!(stats.distribution_snapshot().is_none());
         assert_eq!(stats.distribution_stopped().as_deref().map(String::as_str), Some("bind failed"));
@@ -233,6 +252,40 @@ mod tests {
         let details = ev.details.expect("details");
         assert_eq!(details["error_code"], "relay_distribution_stopped");
         assert_eq!(details["error"], "bind failed");
+    }
+
+    /// The relay stopping stops distribution too, and that clean return is
+    /// not reported: no Critical event on the manager link, which the relay
+    /// keeps until it exits, and nothing withdrawn. An error during the stop,
+    /// and a clean return while the relay runs, are reported as before.
+    #[tokio::test]
+    async fn a_distribution_stopped_with_the_relay_is_not_a_failure() {
+        let (stop, stopping) = watch::channel(false);
+        stop.send_replace(true);
+        let stats = Arc::new(RelayStats::new());
+        let (events, mut rx) = event_channel();
+        let h = tokio::spawn(async { Ok(()) });
+        watch_distribution(h, stopping.clone(), stats.clone(), events.clone()).await.unwrap();
+        assert!(stats.distribution_stopped().is_none());
+        assert!(rx.try_recv().is_err(), "a requested stop raised an event");
+
+        let h = tokio::spawn(async { Err(anyhow::anyhow!("listener failed")) });
+        watch_distribution(h, stopping, stats.clone(), events.clone()).await.unwrap();
+        assert_eq!(
+            stats.distribution_stopped().as_deref().map(String::as_str),
+            Some("listener failed")
+        );
+        assert_eq!(rx.try_recv().unwrap().severity, EventSeverity::Critical);
+
+        let stats = Arc::new(RelayStats::new());
+        let (_stop, running) = watch::channel(false);
+        let h = tokio::spawn(async { Ok(()) });
+        watch_distribution(h, running, stats.clone(), events).await.unwrap();
+        assert_eq!(
+            stats.distribution_stopped().as_deref().map(String::as_str),
+            Some("the subsystem returned without an error")
+        );
+        assert_eq!(rx.try_recv().unwrap().severity, EventSeverity::Critical);
     }
 
     fn context(stats: &Arc<RelayStats>, events: &EventSender) -> Arc<SessionContext> {

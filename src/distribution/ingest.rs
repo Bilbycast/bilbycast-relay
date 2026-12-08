@@ -64,18 +64,28 @@ pub struct IngestHello {
     pub has_audio: bool,
 }
 
-/// Run the distribution ingest QUIC listener(s).
+/// Run the distribution ingest QUIC listener(s), each an endpoint with the
+/// relay's keys for its address ([`crate::server::EndpointKeys`]).
+///
+/// When `cancel` fires — the relay stopping, or the subsystem ending — every
+/// connection is closed with
+/// [`CLOSE_SHUTTING_DOWN`](crate::protocol::CLOSE_SHUTTING_DOWN), as the
+/// forwarder's are ([`crate::server::close`]), and this returns once they are
+/// gone or `shutdown::GRACE` has passed. Up to v0.21.0 they were left open,
+/// and a client waited out its 25 s idle timeout.
 pub async fn run_ingest(
     config: DistributionConfig,
     control: Arc<DistributionControl>,
     hub: Arc<DistributionHub>,
     events: EventSender,
     cancel: CancellationToken,
+    keys: crate::server::EndpointKeys,
 ) -> Result<()> {
     let server_config = build_ingest_server_config()?;
     let entries = config.effective_ingest_addrs();
 
     let mut set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut endpoints = Vec::new();
     for raw in &entries {
         let addr: SocketAddr = raw
             .parse()
@@ -87,9 +97,16 @@ pub async fn run_ingest(
                 continue;
             }
         };
+        let endpoint_config = match keys.endpoint_config(&socket) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("failed to start distribution ingest endpoint on {addr}: {e:#}");
+                continue;
+            }
+        };
         let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
         let endpoint = match quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
+            endpoint_config,
             Some(server_config.clone()),
             socket,
             runtime,
@@ -101,6 +118,7 @@ pub async fn run_ingest(
             }
         };
         tracing::info!("distribution ingest (edge→relay ES) listening on {addr}");
+        endpoints.push(endpoint.clone());
 
         let hub = hub.clone();
         let control = control.clone();
@@ -119,6 +137,7 @@ pub async fn run_ingest(
         _ = cancel.cancelled() => {}
         _ = set.join_next() => {}
     }
+    crate::server::close(&endpoints, crate::shutdown::GRACE).await;
     Ok(())
 }
 
