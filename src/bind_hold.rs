@@ -31,7 +31,7 @@
 //! refused at once, as before, and reported ([`NoRoom`]).
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -289,7 +289,11 @@ impl BindHolds {
         Ok(HeldBind {
             holds: self.clone(),
             tunnel_id,
-            ip: asker.ip,
+            place: Arc::new(Place {
+                holds: self.clone(),
+                ip: asker.ip,
+                given_back: AtomicBool::new(false),
+            }),
             wakes: Some(wakes),
             hold_until: now + window.bounds.hold,
             lasts,
@@ -324,12 +328,44 @@ impl BindHolds {
     }
 }
 
+/// A held bind's place in the room [`BindHolds::hold`] found it: given back
+/// once, at the first of [`HeldPlace::give_back`] and the bind's drop.
+struct Place {
+    holds: Arc<BindHolds>,
+    ip: IpAddr,
+    given_back: AtomicBool,
+}
+
+impl Place {
+    fn give_back(&self) {
+        if !self.given_back.swap(true, Ordering::AcqRel) {
+            self.holds.held.fetch_sub(1, Ordering::AcqRel);
+            self.holds.by_ip.remove(self.ip);
+        }
+    }
+}
+
+/// The place of a held bind ([`HeldBind::place`]), for whoever lets the bind
+/// go before it is dropped. A bind's task that is aborted drops it only when
+/// the runtime next gets to the task, and a bind that takes a held one's place
+/// asks for room at once, so the place has to be free by then.
+#[derive(Clone)]
+pub struct HeldPlace(Arc<Place>);
+
+impl HeldPlace {
+    /// Give the place back now: once, however often this is called, and
+    /// whenever the bind is dropped.
+    pub fn give_back(&self) {
+        self.0.give_back();
+    }
+}
+
 /// A bind held for its tunnel's tokens. Its place is given back when it is
-/// dropped.
+/// dropped, or before, through [`HeldPlace`].
 pub struct HeldBind {
     holds: Arc<BindHolds>,
     tunnel_id: Uuid,
-    ip: IpAddr,
+    place: Arc<Place>,
     /// `None` only while it is dropped.
     wakes: Option<Arc<Notify>>,
     /// [`Bounds::hold`] after it was asked for.
@@ -341,6 +377,11 @@ impl HeldBind {
     /// The tunnel it is held for.
     pub fn tunnel_id(&self) -> Uuid {
         self.tunnel_id
+    }
+
+    /// Its place, to give back before the bind is dropped.
+    pub fn place(&self) -> HeldPlace {
+        HeldPlace(self.place.clone())
     }
 
     /// When its hold runs out, as things stand ([`Lasts`]).
@@ -382,8 +423,7 @@ impl HeldBind {
 
 impl Drop for HeldBind {
     fn drop(&mut self) {
-        self.holds.held.fetch_sub(1, Ordering::AcqRel);
-        self.holds.by_ip.remove(self.ip);
+        self.place.give_back();
         // The tunnel is forgotten with the last bind held for it. Whoever
         // drops last sees only the map's own reference left; one that comes
         // meanwhile finds the entry, or makes it anew, under the same lock.

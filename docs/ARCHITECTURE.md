@@ -568,11 +568,20 @@ socket, so any spacing at all answers one of them; after a crash every tunnel's
 probes arrive together, and each one left unanswered waits for its next probe,
 twice as long each time. On loopback 32 edges were not all reset within 3 s at
 20 ms and 64 took up to 7.6 s at 1 ms; with no spacing all 64 were reset within
-5 ms. The spacing is there against a flood of garbage drawing answers, which
-does not reach the reset here: a packet is answered only when its connection ID
-carries the endpoint's key's signature (garbage does one time in 2^40), and a
-reset is always smaller than the packet that drew it, so it amplifies nothing
-and a loop of resets dies out. A relay with random keys keeps quinn's spacing.
+5 ms. What the spacing bounds is a sender drawing resets at will, and the key
+does not keep anyone from doing that. A packet is answered only when its
+connection ID carries the endpoint's key's signature, which a forged one does
+one time in 2^40, but any client is handed such an ID: the endpoint's answer to
+its handshake carries one. Once that connection is gone, every packet carrying
+the ID draws a reset, sent to whatever source address the packet bears, and
+since the keys now outlive the process the ID goes on drawing them after a
+restart. Answering every one is safe for another reason: a reset is always
+smaller than the packet that drew it (quinn keeps it at least a byte shorter),
+so it amplifies nothing, a sender gets no more bytes out of the relay than it
+sends in, and a loop of resets dies out. What the relay gives up is quinn's
+bound of 50 resets a second on such traffic: sent at line rate from forged
+addresses, it is answered at line rate, an HMAC each, from the relay's address.
+A relay with random keys keeps quinn's spacing.
 
 The keys change, and the first start after the change goes without the reset
 (the edges wait out their idle timeout as before), when the relay first
@@ -650,7 +659,11 @@ hold to run out, after which the control loop answers it as it answers any bind,
 between the messages it reads. Meanwhile the connection is served as before:
 its pings, its other binds and its data. A held bind goes unanswered, its place
 given back, when its side is unbound or bound again on its connection, and when
-the connection ends.
+the connection ends. The control loop gives the place back itself as it lets
+the bind go (`bind_hold::HeldPlace`), not when the runtime gets round to
+dropping the aborted task, so a bind of the same side again takes the room the
+older one had: on an address or a relay that is full, it is held rather than
+refused with a `no room` Warning that nothing extra caused.
 
 How long a bind is held is what its edge waits for (`bind_hold::Lasts`). A
 connection's first bind of a side — or one that takes the place of a held

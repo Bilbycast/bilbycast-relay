@@ -191,12 +191,18 @@ impl EndpointKeys {
         // tunnel's probes arrive together: measured on loopback, 32 edges were
         // not all reset within 3 s at 20 ms, and 64 took up to 7.6 s at 1 ms,
         // each one unanswered waiting twice as long for its next probe. With
-        // none, all 64 were reset within 5 ms. The spacing guards against a
-        // flood of garbage drawing answers, and none comes here: a packet is
-        // answered only when its connection ID carries this key's signature,
-        // which garbage does one time in 2^40, and the reset is always smaller
-        // than the packet that drew it, so it amplifies nothing and a loop of
-        // resets dies out.
+        // none, all 64 were reset within 5 ms. The key does not stand in for
+        // the spacing: a packet is answered only when its connection ID
+        // carries this key's signature (a forged one does one time in 2^40),
+        // but any client is handed such an ID in the answer to its handshake,
+        // and once that connection is gone each packet carrying it draws a
+        // reset to whatever source address it bears, across restarts too. What
+        // makes answering every one safe is that a reset is always smaller
+        // than the packet that drew it (quinn keeps it at least a byte
+        // shorter): it amplifies nothing, gives a sender no more bytes than it
+        // sends, and a loop of resets dies out. Given up is quinn's bound of 50
+        // a second on that reflection (`docs/ARCHITECTURE.md` § A Relay That
+        // Did Not Stop).
         config.min_reset_interval(Duration::ZERO);
         Ok(config)
     }

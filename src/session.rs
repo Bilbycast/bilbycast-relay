@@ -21,7 +21,7 @@ use quinn::Connection;
 use tokio::task::{AbortHandle, JoinSet};
 use uuid::Uuid;
 
-use crate::bind_hold::{Asker, Lasts, NoRoom, NotHeld};
+use crate::bind_hold::{Asker, HeldPlace, Lasts, NoRoom, NotHeld};
 use crate::manager::events::{EventSender, EventSeverity, category};
 use crate::protocol::*;
 use crate::stats::RelayStats;
@@ -217,16 +217,16 @@ async fn handle_control_stream(
 
     // The binds held for their tunnel's tokens (`TunnelRouter::hold`): each a
     // task that ends when the tokens come or the hold runs out, and is then
-    // answered here as any bind is. One is aborted, unanswered, when its side
-    // is unbound or bound again, and all of them with the connection, since
-    // dropping the set aborts what is in it. A side in `bound` and not here
-    // has been answered on this connection, or unbound, so a bind of it again
-    // is held only `bind_hold::HOLD` (`Lasts`): an edge from v0.118.0 on waits
-    // 15 s for that answer. One the cap above has taken out of `bound` is held
-    // as a first bind again, which no edge meets: an edge binds one tunnel on
-    // each connection.
+    // answered here as any bind is. One is let go, unanswered, when its side
+    // is unbound or bound again, and all of them with the connection
+    // (`Holding`'s drop, which gives its place back at once). A side in
+    // `bound` and not here has been answered on this connection, or unbound,
+    // so a bind of it again is held only `bind_hold::HOLD` (`Lasts`): an edge
+    // from v0.118.0 on waits 15 s for that answer. One the cap above has taken
+    // out of `bound` is held as a first bind again, which no edge meets: an
+    // edge binds one tunnel on each connection.
     let mut held: JoinSet<(Uuid, TunnelProtocol, TunnelEndpoint)> = JoinSet::new();
-    let mut holding: HashMap<(Uuid, TunnelDirection), AbortHandle> = HashMap::new();
+    let mut holding: HashMap<(Uuid, TunnelDirection), Holding> = HashMap::new();
 
     // Whole messages, read on beside the holds: a read cut short by a hold
     // that ends would lose what it had read of a message, and the next item
@@ -245,12 +245,12 @@ async fn handle_control_stream(
                     Ok((task, (tunnel_id, protocol, endpoint))) => {
                         // Not if its side has been unbound or bound again since.
                         let side = (tunnel_id, endpoint.direction);
-                        if holding.get(&side).is_some_and(|h| h.id() == task) {
+                        if holding.get(&side).is_some_and(|h| h.task.id() == task) {
                             holding.remove(&side);
                             bind_and_answer(ctx, send, connection, connection_id, tunnel_id, protocol, endpoint).await?;
                         }
                     }
-                    Err(ended) => holding.retain(|_, h| h.id() != ended.id()),
+                    Err(ended) => holding.retain(|_, h| h.task.id() != ended.id()),
                 }
                 continue;
             }
@@ -347,10 +347,9 @@ async fn handle_control_stream(
                 // first is held still: no bind of it has been answered here.
                 let first = bound.insert(side) || holding.contains_key(&side);
                 let lasts = if first { Lasts::Window } else { Lasts::Hold };
-                // A bind of a side held already takes its place.
-                if let Some(older) = holding.remove(&side) {
-                    older.abort();
-                }
+                // A bind of a side held already takes its place, and its room:
+                // the older one is let go before this one asks for room.
+                holding.remove(&side);
                 let asker = Asker {
                     ip: connection.remote_address().ip(),
                     per_ip: ctx.max_connections_per_ip,
@@ -358,6 +357,7 @@ async fn handle_control_stream(
                 };
                 match ctx.router.hold(tunnel_id, asker, lasts) {
                     Ok(hold) => {
+                        let place = hold.place();
                         tracing::info!(
                             "Connection '{connection_id}' bind of tunnel {tunnel_id} held until the manager sends the tunnel's tokens: the relay has just started"
                         );
@@ -366,7 +366,7 @@ async fn handle_control_stream(
                             router.wait_for_tokens(&hold).await;
                             (tunnel_id, protocol, endpoint)
                         });
-                        holding.insert(side, task);
+                        holding.insert(side, Holding { task, place });
                         continue;
                     }
                     Err(NotHeld::NoRoom(no_room)) => {
@@ -382,9 +382,7 @@ async fn handle_control_stream(
                 ctx.event_sender.emit_with_id(EventSeverity::Info, category::TUNNEL, "Tunnel unbound by edge", &tunnel_id.to_string());
                 // A bind of it that is held goes unanswered.
                 for direction in [TunnelDirection::Ingress, TunnelDirection::Egress] {
-                    if let Some(hold) = holding.remove(&(tunnel_id, direction)) {
-                        hold.abort();
-                    }
+                    holding.remove(&(tunnel_id, direction));
                 }
                 if let Some(peer_id) = ctx.router.unbind(&tunnel_id, connection_id) {
                     notify_peer_gone(ctx, &peer_id, tunnel_id, PEER_UNBOUND).await;
@@ -418,6 +416,24 @@ async fn handle_control_stream(
                 .await?;
             }
         }
+    }
+}
+
+/// A bind held for its tokens on a connection's control stream: the task that
+/// waits for them, and the place it holds.
+struct Holding {
+    task: AbortHandle,
+    place: HeldPlace,
+}
+
+impl Drop for Holding {
+    /// Let the bind go: its task is aborted (nothing, if it has ended), and its
+    /// place given back now rather than when the runtime next gets to the
+    /// aborted task and drops the bind, so a bind that takes its place in the
+    /// same turn of the loop finds the room it had.
+    fn drop(&mut self) {
+        self.task.abort();
+        self.place.give_back();
     }
 }
 
@@ -2529,6 +2545,28 @@ mod held_bind_tests {
         two.connection.close(0u32.into(), b"");
         holds(&ctx, 1).await;
         held(&mut none, Uuid::new_v4(), Ingress, None).await;
+    }
+
+    /// A bind of a side that is held still takes the older bind's place, its
+    /// room included: on an address that may have one bind held, it is held,
+    /// not refused with a `no room` Warning for the place the older one had,
+    /// though the older one's aborted task has not been dropped yet when the
+    /// new bind asks for its place.
+    #[tokio::test]
+    async fn a_bind_of_a_side_held_again_takes_the_older_ones_place() {
+        let (relay, cert, ctx, mut events) = start_relay_capped(true, 1, 100);
+        ctx.router.expect_tokens_from_manager_within(bounds(LONG));
+        let id = Uuid::new_v4();
+        let mut edge = Edge::connect(relay, &cert).await;
+        held(&mut edge, id, Ingress, Some(INGRESS)).await;
+        held(&mut edge, id, Ingress, Some(INGRESS)).await;
+        assert_eq!(no_room(&mut events), []);
+        holds(&ctx, 1).await;
+
+        authorize(&ctx, id);
+        let answer = edge.answer().await;
+        assert!(waiting(&answer, id), "{answer:?}");
+        holds(&ctx, 0).await;
     }
 
     /// A held bind counts against the connection's tunnel cap, as a bind does.
