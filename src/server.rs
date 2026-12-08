@@ -85,14 +85,15 @@ impl QuicServer {
         ctx.set_stopping();
         let endpoints: Vec<quinn::Endpoint> =
             self.endpoints.into_iter().map(|(_, endpoint)| endpoint).collect();
-        close(&endpoints, crate::shutdown::GRACE).await;
+        close(&endpoints, CLOSE_SHUTTING_DOWN, RELAY_SHUTTING_DOWN, crate::shutdown::GRACE).await;
         // Dropping the JoinSet aborts the accept loops that are left.
     }
 }
 
-/// Close every connection on `endpoints` with
-/// [`CLOSE_SHUTTING_DOWN`](crate::protocol::CLOSE_SHUTTING_DOWN), refuse new
-/// ones, and wait up to `within` for them to be gone.
+/// Close every connection on `endpoints` with the application close `code`
+/// and `reason`, refuse new ones, and wait up to `within` for them to be gone.
+/// A stopping relay closes the forwarder's with
+/// [`CLOSE_SHUTTING_DOWN`](crate::protocol::CLOSE_SHUTTING_DOWN).
 ///
 /// The CONNECTION_CLOSE goes to each edge at once. What is waited for is quinn
 /// holding each closed connection for three probe timeouts, to send the close
@@ -103,10 +104,10 @@ impl QuicServer {
 ///
 /// The distribution ingest's endpoints are closed here too, when distribution
 /// stops (`distribution::ingest::run_ingest`).
-pub async fn close(endpoints: &[quinn::Endpoint], within: Duration) {
-    let code = quinn::VarInt::from_u32(CLOSE_SHUTTING_DOWN);
+pub async fn close(endpoints: &[quinn::Endpoint], code: u32, reason: &[u8], within: Duration) {
+    let code = quinn::VarInt::from_u32(code);
     for endpoint in endpoints {
-        endpoint.close(code, RELAY_SHUTTING_DOWN);
+        endpoint.close(code, reason);
     }
     let idle = futures_util::future::join_all(endpoints.iter().map(|e| e.wait_idle()));
     if tokio::time::timeout(within, idle).await.is_err() {
@@ -184,6 +185,19 @@ impl EndpointKeys {
         config.cid_generator(move || {
             Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(cid_key))
         });
+        // Answer every such packet, not one per 20 ms (quinn's default). quinn
+        // reads the clock once for all the datagrams waiting at its socket, so
+        // any spacing at all answers one of them, and after a crash every
+        // tunnel's probes arrive together: measured on loopback, 32 edges were
+        // not all reset within 3 s at 20 ms, and 64 took up to 7.6 s at 1 ms,
+        // each one unanswered waiting twice as long for its next probe. With
+        // none, all 64 were reset within 5 ms. The spacing guards against a
+        // flood of garbage drawing answers, and none comes here: a packet is
+        // answered only when its connection ID carries this key's signature,
+        // which garbage does one time in 2^40, and the reset is always smaller
+        // than the packet that drew it, so it amplifies nothing and a loop of
+        // resets dies out.
+        config.min_reset_interval(Duration::ZERO);
         Ok(config)
     }
 
@@ -547,18 +561,20 @@ mod reset_tests {
         create_session_context(Arc::new(RelayStats::new()), events, false, 64, 100)
     }
 
-    /// Run a relay with `config` on a runtime of its own, connect an edge to
-    /// it, and then kill it: its runtime is dropped with the connection open,
-    /// so no CONNECTION_CLOSE leaves, as when the process is killed. Then start
-    /// a relay with `restarted` on the same address, and send it the edge's
-    /// next packet. What ends the edge's connection, if anything does within
-    /// `within`.
+    /// Run a relay with `config` on a runtime of its own, connect `edges`
+    /// edges to it, each on an endpoint of its own as an edge dials each
+    /// tunnel, and then kill it: its runtime is dropped with the connections
+    /// open, so no CONNECTION_CLOSE leaves, as when the process is killed. Then
+    /// start a relay with `restarted` on the same address, and send it every
+    /// edge's next packet at once. What ends each edge's connection, if
+    /// anything does within `within`.
     async fn killed_and_restarted(
         dir: &std::path::Path,
         config: RelayConfig,
         restarted: RelayConfig,
+        edges: usize,
         within: Duration,
-    ) -> Option<quinn::ConnectionError> {
+    ) -> Vec<Option<quinn::ConnectionError>> {
         let server = QuicServer::bind(&config).unwrap();
         let addr = server.local_addrs()[0];
         let (kill, killed) = tokio::sync::oneshot::channel::<()>();
@@ -575,8 +591,12 @@ mod reset_tests {
             drop(runtime);
         });
 
-        let (_endpoint, conn, mut control, _recv) = edge(addr, &certificate(dir), 100).await;
-        write_message(&mut control, &EdgeMessage::Ping).await.unwrap();
+        let mut connected = Vec::with_capacity(edges);
+        for _ in 0..edges {
+            let (endpoint, conn, mut control, recv) = edge(addr, &certificate(dir), 100).await;
+            write_message(&mut control, &EdgeMessage::Ping).await.unwrap();
+            connected.push((endpoint, conn, control, recv));
+        }
         kill.send(()).unwrap();
         relay.join().unwrap();
 
@@ -591,8 +611,15 @@ mod reset_tests {
             let _ = stopped.await;
         }));
 
-        write_message(&mut control, &EdgeMessage::Ping).await.unwrap();
-        let ended = timeout(within, conn.closed()).await.ok();
+        for (_, _, control, _) in &mut connected {
+            write_message(control, &EdgeMessage::Ping).await.unwrap();
+        }
+        let ended = futures_util::future::join_all(
+            connected
+                .iter()
+                .map(|(_, conn, _, _)| async { timeout(within, conn.closed()).await.ok() }),
+        )
+        .await;
         let _ = stop.send(());
         run.await.unwrap();
         ended
@@ -608,12 +635,33 @@ mod reset_tests {
     async fn a_killed_relay_restarted_with_its_secret_resets_its_edges_connections() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path(), "127.0.0.1:0".parse().unwrap(), Some("s3cret"));
-        let ended =
-            killed_and_restarted(dir.path(), config.clone(), config, Duration::from_secs(3)).await;
+        let within = Duration::from_secs(3);
+        let ended = killed_and_restarted(dir.path(), config.clone(), config, 1, within).await;
         assert!(
-            matches!(ended, Some(quinn::ConnectionError::Reset)),
+            matches!(ended[..], [Some(quinn::ConnectionError::Reset)]),
             "the edge's connection was not reset: {ended:?}"
         );
+    }
+
+    /// Every edge's, when their packets reach the restarted relay together, as
+    /// the probes of a relay's tunnels fall due together after a crash: each
+    /// tunnel is a connection on an endpoint of its own, and all of them lost
+    /// the relay at the same moment. With quinn's default spacing between
+    /// resets, one per 20 ms, the restarted relay left most of these packets
+    /// unanswered, and each of those connections waited for its next probe,
+    /// twice as long each time: some of 32 edges past 3 s. With 1 ms, some of
+    /// 64 waited 7.6 s.
+    #[tokio::test]
+    async fn a_killed_relay_restarted_with_its_secret_resets_every_edge_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "127.0.0.1:0".parse().unwrap(), Some("s3cret"));
+        let within = Duration::from_secs(1);
+        let ended = killed_and_restarted(dir.path(), config.clone(), config, 48, within).await;
+        let reset = ended
+            .iter()
+            .filter(|e| matches!(e, Some(quinn::ConnectionError::Reset)))
+            .count();
+        assert_eq!(reset, ended.len(), "{ended:?}");
     }
 
     /// The reset is the relay's own: a relay with another secret, or none,
@@ -633,10 +681,11 @@ mod reset_tests {
                 dir.path(),
                 config(dir.path(), any, secret),
                 config(dir.path(), any, restarted),
+                1,
                 Duration::from_secs(2),
             )
             .await;
-            assert!(ended.is_none(), "{secret:?} then {restarted:?}: {ended:?}");
+            assert!(matches!(ended[..], [None]), "{secret:?} then {restarted:?}: {ended:?}");
         }
     }
 

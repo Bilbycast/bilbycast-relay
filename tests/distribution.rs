@@ -4673,10 +4673,10 @@ async fn an_offer_str0m_refuses_is_a_400_that_raises_no_event() {
 }
 
 /// relay#15: a distribution subsystem that cannot start returns an error that
-/// names the directory, so the relay can report it and keep forwarding — and
-/// it cancels its token, so nothing it spawned outlives it.
+/// names the directory, so the relay can report it and keep forwarding. The
+/// token it was given is the relay's stop, which it leaves alone.
 #[tokio::test]
-async fn run_distribution_names_an_unusable_origin_root_and_cancels() {
+async fn run_distribution_names_an_unusable_origin_root() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("not-a-directory");
     std::fs::write(&file, b"x").unwrap();
@@ -4708,20 +4708,25 @@ async fn run_distribution_names_an_unusable_origin_root_and_cancels() {
         msg.starts_with(&format!("distribution origin storage dir {}: ", root.display())),
         "{msg}"
     );
-    assert!(cancel.is_cancelled());
+    assert!(!cancel.is_cancelled(), "the relay is not stopping");
 }
 
 /// relay#15: a listener that cannot bind ends the subsystem with an error
-/// naming it, rather than an `Ok` that says nothing.
+/// naming it, rather than an `Ok` that says nothing. What the subsystem
+/// started stops with it, here the QUIC ingest, whose port is let go; the
+/// token it was given is the relay's stop, which it leaves alone, since the
+/// ingest reads it to tell its clients whether the relay is stopping (it closes
+/// them with code 0, not `CLOSE_SHUTTING_DOWN`).
 #[tokio::test]
-async fn run_distribution_names_a_listener_it_cannot_bind_and_cancels() {
+async fn run_distribution_names_a_listener_it_cannot_bind_and_stops_what_it_started() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap();
+    let ingest = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let origin = tempfile::tempdir().unwrap();
     let cfg = DistributionConfig {
         origin_storage_dir: Some(origin.path().join("origin").display().to_string()),
         http_addrs: Some(vec![addr.to_string()]),
-        ingest_addrs: Some(vec!["127.0.0.1:0".to_string()]),
+        ingest_addrs: Some(vec![ingest.to_string()]),
         ..Default::default()
     };
     let control = DistributionControl::new(RuntimeDistConfig::from_config(&cfg, None), vec![]);
@@ -4744,7 +4749,11 @@ async fn run_distribution_names_a_listener_it_cannot_bind_and_cancels() {
     .expect_err("the HTTP address is taken");
     let msg = format!("{err:#}");
     assert!(msg.starts_with(&format!("failed to bind distribution HTTP on {addr}: ")), "{msg}");
-    assert!(cancel.is_cancelled());
+    assert!(!cancel.is_cancelled(), "the relay is not stopping");
+    assert!(
+        eventually(Duration::from_secs(5), || std::net::UdpSocket::bind(ingest).is_ok()).await,
+        "the ingest listener outlived the subsystem"
+    );
     drop(taken);
 }
 
@@ -4794,6 +4803,24 @@ async fn distribution_on_loopback(
     Arc<DistributionHub>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
+    let (http, ingest, hub, service) = distribution_service(cancel, origin, cascade);
+    let run = tokio::spawn(service);
+    listening(http).await;
+    (http, ingest, hub, run)
+}
+
+/// The same, not yet running: its HTTP address, its QUIC ingest address, its
+/// hub, and `run_distribution`'s future, for a test to run where it chooses.
+fn distribution_service(
+    cancel: &CancellationToken,
+    origin: &std::path::Path,
+    cascade: Vec<bilbycast_relay::config::CascadeSource>,
+) -> (
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    Arc<DistributionHub>,
+    impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+) {
     // Free ports, for listeners it binds itself.
     let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let ingest = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
@@ -4809,7 +4836,7 @@ async fn distribution_on_loopback(
     let control = DistributionControl::new(RuntimeDistConfig::from_config(&cfg, Some(lo)), cascade);
     let (events, _) = event_channel();
     let hub = Arc::new(DistributionHub::new());
-    let run = tokio::spawn(bilbycast_relay::distribution::run_distribution(
+    let service = bilbycast_relay::distribution::run_distribution(
         cfg,
         control,
         hub.clone(),
@@ -4817,7 +4844,12 @@ async fn distribution_on_loopback(
         events,
         Arc::new(bilbycast_relay::stats::RelayStats::new()),
         EndpointKeys::new(None),
-    ));
+    );
+    (http, ingest, hub, service)
+}
+
+/// Wait until the distribution HTTP listener on `http` takes connections.
+async fn listening(http: std::net::SocketAddr) {
     let listening = tokio::time::timeout(Duration::from_secs(5), async {
         while tokio::net::TcpStream::connect(http).await.is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4825,7 +4857,6 @@ async fn distribution_on_loopback(
     })
     .await;
     assert!(listening.is_ok(), "the distribution HTTP listener did not come up");
-    (http, ingest, hub, run)
 }
 
 /// Publish a decodable stream into `hub` as `stream` — a frame every 33 ms, an
@@ -4948,6 +4979,124 @@ async fn a_stopping_distribution_closes_its_sessions_and_its_ingest_in_time() {
 
     feeding.cancel();
     feeder.await.unwrap();
+}
+
+/// The same on a runtime of the relay's own, which `main` runs the service on
+/// and drops as soon as it has returned (`shutdown::run`), and with no QUIC ES
+/// ingest connection, as on every relay today: no bilbycast edge opens one.
+/// Every viewer is told before the runtime goes; one whose session had not yet
+/// sent its close would be dropped with the runtime and wait for ICE to give
+/// up on the relay.
+///
+/// With nothing to close, the ingest listener ends in the poll that sees the
+/// stop, which on a multi-threaded runtime can be before the service sees it.
+/// That race is too narrow to be lost here reliably (a service that took it
+/// for a listener's end passed this test); it is pinned by
+/// `distribution::tests::a_stop_closes_the_sessions_whatever_ended_before_it`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_closes_every_session_before_the_relays_runtime_goes() {
+    use bilbycast_relay::distribution::webrtc::session::SessionEnd;
+
+    for _ in 0..4 {
+        let origin = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let (http_addr, _, hub, service) = distribution_service(&cancel, origin.path(), Vec::new());
+        let relay = std::thread::spawn(move || bilbycast_relay::shutdown::run(service));
+        listening(http_addr).await;
+
+        let feeding = CancellationToken::new();
+        let feeder = feed(hub.clone(), "live", feeding.clone());
+        let mut viewers = Vec::new();
+        for _ in 0..3 {
+            viewers.push(watch(http_addr, "live").await);
+        }
+
+        cancel.cancel();
+        tokio::task::spawn_blocking(move || relay.join().unwrap())
+            .await
+            .unwrap()
+            .expect("a requested stop is not an error");
+        for viewer in &mut viewers {
+            assert!(
+                ends_within(viewer, Duration::from_secs(3)).await,
+                "a viewer was not told that the relay stops"
+            );
+            assert_eq!(viewer.end(), Some(SessionEnd::Closed), "the relay closed it");
+        }
+
+        feeding.cancel();
+        feeder.await.unwrap();
+    }
+}
+
+/// The ingest's connections are closed with `CLOSE_SHUTTING_DOWN` only when
+/// the relay stops. When distribution stops and the relay does not — a
+/// listener ended, which ends the ingest with it, and nothing brings
+/// distribution back until the relay is restarted — they are closed with code
+/// 0 and `distribution stopped`, so that a client that knows the code does not
+/// take it for a restart that is not coming.
+#[tokio::test]
+async fn the_ingest_says_the_relay_stops_only_when_it_does() {
+    use bilbycast_relay::distribution::ingest::DISTRIBUTION_STOPPED;
+    use bilbycast_relay::protocol::{CLOSE_SHUTTING_DOWN, RELAY_SHUTTING_DOWN};
+
+    for relay_stops in [false, true] {
+        // As `run_distribution` hands them over: the relay's stop, and the
+        // subsystem's own token under it.
+        let relay_stop = CancellationToken::new();
+        let cancel = relay_stop.child_token();
+        let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let cfg = DistributionConfig {
+            ingest_addrs: Some(vec![addr.to_string()]),
+            require_ingest_token: false,
+            ..Default::default()
+        };
+        let control =
+            DistributionControl::new(RuntimeDistConfig::from_config(&cfg, None), Vec::new());
+        let (events, _) = event_channel();
+        let run = tokio::spawn(ingest::run_ingest(
+            cfg,
+            control,
+            Arc::new(DistributionHub::new()),
+            events,
+            cancel.clone(),
+            relay_stop.clone(),
+            EndpointKeys::new(None),
+        ));
+        let client = make_ingest_client();
+        let conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.connect(addr, "bilbycast-distribution").unwrap(),
+        )
+        .await
+        .expect("the ingest did not answer")
+        .unwrap();
+
+        match relay_stops {
+            true => relay_stop.cancel(),
+            false => cancel.cancel(),
+        }
+        let why = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("the ingest's connection was not closed");
+        let (code, reason) = match relay_stops {
+            true => (CLOSE_SHUTTING_DOWN, RELAY_SHUTTING_DOWN),
+            false => (0, DISTRIBUTION_STOPPED),
+        };
+        match why {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                let code = quinn::VarInt::from_u32(code);
+                assert_eq!(close.error_code, code, "relay stops: {relay_stops}");
+                assert_eq!(&close.reason[..], reason, "relay stops: {relay_stops}");
+            }
+            other => panic!("relay stops: {relay_stops}: {other:?}"),
+        }
+        tokio::time::timeout(bilbycast_relay::shutdown::GRACE + Duration::from_millis(500), run)
+            .await
+            .expect("the ingest did not return within its grace")
+            .unwrap()
+            .unwrap();
+    }
 }
 
 /// A cascade pull closes its upstream session when its relay stops, so the

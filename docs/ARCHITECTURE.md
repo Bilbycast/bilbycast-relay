@@ -486,15 +486,24 @@ cascade's upstream relay ends its session at once and comes back by its own
 back-off, rather than when ICE gives up on this relay some 30 s later. Every
 QUIC ES ingest connection is closed with `CLOSE_SHUTTING_DOWN` and `relay
 shutting down`, as an edge's is, which raises the ingest's own `distribution
-ingest closed` Info event as any end of it does (and the ingest closes the same
-way when distribution stops on its own, since its end cancels the ingest). The
-HTTP listeners stop accepting and answer what they have been asked, and a
-cascade pull still waiting for its upstream's WHEP answer gives up at once.
-Distribution then returns `Ok`, and its watcher (`supervise::watch_distribution`),
-told by the stop that the relay is stopping, raises nothing: no
-`relay_distribution_stopped`, and the capabilities stay as they are until the
-process exits. Up to v0.21.0 distribution was left to the process's exit: its
-sessions ended unannounced, and an ES ingest waited out its 25 s idle timeout.
+ingest closed` Info event as any end of it does. (When distribution stops on
+its own and the relay does not, its end closes the ingest's connections too,
+but with code 0 and `distribution stopped`: distribution is not coming back
+until the relay is restarted, so they are not told it is restarting. The ingest
+tells the two apart by the relay's stop token, which the subsystem's own token
+is a child of.) The HTTP listeners stop accepting and answer what they have been
+asked, and a cascade pull still waiting for its upstream's WHEP answer gives up
+at once. Distribution then returns `Ok`, and its watcher
+(`supervise::watch_distribution`), told by the stop that the relay is stopping,
+raises nothing: no `relay_distribution_stopped`, and the capabilities stay as
+they are until the process exits. A listener with nothing to close (an ingest
+with no connection: no bilbycast edge opens one today) ends in the poll that
+sees the stop, which on the relay's multi-threaded runtime can be before the
+subsystem sees it; the subsystem still takes that for the stop and closes its
+sessions before it returns (`distribution::until_stopped`), since the runtime,
+exiting, drops any session that has not yet sent its close. Up to v0.21.0
+distribution was left to the process's exit: its sessions ended unannounced,
+and an ES ingest waited out its 25 s idle timeout.
 
 The bilbycast-portal binary stops on SIGTERM and SIGINT too: it stops taking
 connections and answers the requests in flight for up to the same 2 s (up to
@@ -506,7 +515,10 @@ Pinned by `server::shutdown_tests`, `shutdown::tests`, `shutdown::run_tests`,
 `sigterm_stops_the_portal_cleanly` in `tests/portal.rs`,
 `manager::client::rotation_tests::a_relay_that_is_stopping_refuses_a_rotation`,
 `distribution::tests::a_stop_waits_for_what_it_closes_for_the_grace_at_most`,
-`a_stopping_distribution_closes_*` in `tests/distribution.rs`,
+`distribution::tests::a_stop_closes_the_sessions_whatever_ended_before_it`,
+`a_stopping_distribution_closes_*`,
+`a_stop_closes_every_session_before_the_relays_runtime_goes` and
+`the_ingest_says_the_relay_stops_only_when_it_does` in `tests/distribution.rs`,
 `distribution::cascade::tests::a_cancelled_pull_does_not_wait_for_its_upstream_to_answer`
 and `supervise::tests::a_distribution_stopped_with_the_relay_is_not_a_failure`.
 
@@ -532,6 +544,18 @@ run without a manager) draws random keys each start, as every relay did up to
 v0.21.0, when the restarted relay dropped an edge's packets unanswered and each
 edge waited out its 25 s idle timeout.
 
+The restarted relay answers every such packet. quinn spaces its resets 20 ms
+apart by default, and reads the clock once for all the datagrams waiting at its
+socket, so any spacing at all answers one of them; after a crash every tunnel's
+probes arrive together, and each one left unanswered waits for its next probe,
+twice as long each time. On loopback 32 edges were not all reset within 3 s at
+20 ms and 64 took up to 7.6 s at 1 ms; with no spacing all 64 were reset within
+5 ms. The spacing is there against a flood of garbage drawing answers, which
+does not reach the reset here: a packet is answered only when its connection ID
+carries the endpoint's key's signature (garbage does one time in 2^40), and a
+reset is always smaller than the packet that drew it, so it amplifies nothing
+and a loop of resets dies out. A relay with random keys keeps quinn's spacing.
+
 The keys change, and the first start after the change goes without the reset
 (the edges wait out their idle timeout as before), when the relay first
 registers (it had no secret), when the manager rotates its secret
@@ -549,7 +573,8 @@ relay of this release with `require_bind_auth: true`** at all. The restart onto
 this release resets nothing, because the binary it replaces drew random keys.
 
 Pinned by `server::reset_tests` (a killed relay restarted with its secret
-resets the edge's connection; one with another secret, or none, does not) and
+resets the edge's connection, and 48 edges' at once within a second; one with
+another secret, or none, does not) and
 `tests/shutdown.rs` (`a_relay_killed_and_restarted_resets_every_edge_connection`,
 and under `viewer-distribution`
 `a_relay_killed_and_restarted_resets_every_distribution_ingest_connection`).

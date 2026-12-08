@@ -68,8 +68,10 @@ they are not either/or.
   (`ALPN bilbycast-distribution`, default `:4486`). Wire format in
   `src/distribution/ingest.rs`. Not required — WHIP-in works today. Its
   connections are closed with `CLOSE_SHUTTING_DOWN` (2) when the relay stops,
-  as the forwarder's are, and a relay killed and started again with its node
-  secret answers a client's next packet on one with a stateless reset (see
+  as the forwarder's are, and with code 0 and `distribution stopped` when
+  distribution stops while the relay runs (it is not coming back until the
+  relay is restarted); a relay killed and started again with its node secret
+  answers a client's next packet on one with a stateless reset (see
   [When the relay stops](#when-the-relay-stops)).
 - **Keyframe cache**: the relay caches the last IDR access unit per stream, so a
   late-joining viewer decodes immediately instead of waiting for the source's
@@ -187,10 +189,14 @@ advertising `viewer-distribution`, `origin-policy`, `token-keyring` and
 `live-streams`, refuses every `configure_distribution` push from then on (so
 the manager keeps a drop or a clip expiry it sends as owed, rather than
 settling one that went nowhere), and reports `"distribution": "stopped"` on
-its public `/health` and `distribution_error` on its manager health. QUIC and
-native-UDP tunnels carry on. Before relay#15 the same failure exited the whole
-process, and on 2026-09-22 a root-owned `/var/lib/bilbycast/relay/origin` put
-a production relay that used no distribution at all into a restart loop.
+its public `/health` and `distribution_error` on its manager health. Each
+QUIC ES ingest connection it held is closed with code 0 and the reason
+`distribution stopped`, not with the `CLOSE_SHUTTING_DOWN` a relay's stop
+sends, which a client that knows the code would take for a restart that is not
+coming. QUIC and native-UDP tunnels carry on. Before relay#15 the same failure
+exited the whole process, and on 2026-09-22 a root-owned
+`/var/lib/bilbycast/relay/origin` put a production relay that used no
+distribution at all into a restart loop.
 
 The relay's own stop ends the subsystem too, which is none of this: it
 closes what it holds and is logged, not reported (see

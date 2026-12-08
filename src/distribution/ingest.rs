@@ -36,12 +36,17 @@ use tokio_util::sync::CancellationToken;
 use crate::config::DistributionConfig;
 use crate::distribution_control::DistributionControl;
 use crate::manager::events::{category, EventSender, EventSeverity};
+use crate::protocol::{CLOSE_SHUTTING_DOWN, RELAY_SHUTTING_DOWN};
 
 use super::es::{EsFrame, EsKind, MAX_FRAME_BYTES};
 use super::hub::{DistributionHub, Publisher, StreamEnd};
 
 /// ALPN for the distribution ingest QUIC endpoint.
 pub const ALPN_DISTRIBUTION: &[u8] = b"bilbycast-distribution";
+
+/// The reason the ingest's connections are closed with, code 0, when
+/// distribution stops and the relay does not ([`run_ingest`]).
+pub const DISTRIBUTION_STOPPED: &[u8] = b"distribution stopped";
 
 const KIND_VIDEO: u8 = 1;
 const KIND_AUDIO: u8 = 2;
@@ -67,18 +72,23 @@ pub struct IngestHello {
 /// Run the distribution ingest QUIC listener(s), each an endpoint with the
 /// relay's keys for its address ([`crate::server::EndpointKeys`]).
 ///
-/// When `cancel` fires — the relay stopping, or the subsystem ending — every
-/// connection is closed with
-/// [`CLOSE_SHUTTING_DOWN`](crate::protocol::CLOSE_SHUTTING_DOWN), as the
-/// forwarder's are ([`crate::server::close`]), and this returns once they are
-/// gone or `shutdown::GRACE` has passed. Up to v0.21.0 they were left open,
-/// and a client waited out its 25 s idle timeout.
+/// When `cancel` fires, or a listener stops, every connection is closed
+/// ([`crate::server::close`]) and this returns once they are gone or
+/// `shutdown::GRACE` has passed. Up to v0.21.0 they were left open, and a
+/// client waited out its 25 s idle timeout. `relay_stop` fires when the relay
+/// stops (`cancel` fires with it): then the close is
+/// [`CLOSE_SHUTTING_DOWN`](crate::protocol::CLOSE_SHUTTING_DOWN) and
+/// `relay shutting down`, as the forwarder's connections get, which a client
+/// that knows the code takes for the relay's restart. Otherwise distribution
+/// has stopped with the relay still running, and will not come back until the
+/// relay is restarted, so the close is code 0 and `distribution stopped`.
 pub async fn run_ingest(
     config: DistributionConfig,
     control: Arc<DistributionControl>,
     hub: Arc<DistributionHub>,
     events: EventSender,
     cancel: CancellationToken,
+    relay_stop: CancellationToken,
     keys: crate::server::EndpointKeys,
 ) -> Result<()> {
     let server_config = build_ingest_server_config()?;
@@ -137,7 +147,11 @@ pub async fn run_ingest(
         _ = cancel.cancelled() => {}
         _ = set.join_next() => {}
     }
-    crate::server::close(&endpoints, crate::shutdown::GRACE).await;
+    let (code, reason) = match relay_stop.is_cancelled() {
+        true => (CLOSE_SHUTTING_DOWN, RELAY_SHUTTING_DOWN),
+        false => (0, DISTRIBUTION_STOPPED),
+    };
+    crate::server::close(&endpoints, code, reason, crate::shutdown::GRACE).await;
     Ok(())
 }
 
