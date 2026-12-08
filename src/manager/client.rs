@@ -1578,11 +1578,12 @@ fn distribution_refusal(
 fn configure_distribution(
     control: Option<&Arc<DistributionControl>>,
     relay_config: &RelayConfig,
+    identity: &ManagerConfig,
     config_path: &PathBuf,
     action: &serde_json::Value,
 ) -> Result<(), String> {
     apply_configure_distribution(control, action)?;
-    persist_distribution_config(control, relay_config, config_path);
+    persist_distribution_config(control, relay_config, identity, config_path);
     Ok(())
 }
 
@@ -1606,7 +1607,10 @@ fn configure_distribution(
 ///
 /// Falling back to the in-memory config when the file cannot be read keeps the
 /// old behaviour for the case it was written for — a file that is missing or
-/// unparseable — rather than refusing to persist at all.
+/// unparseable — rather than refusing to persist at all. That config is the
+/// startup snapshot, so each writer also writes what it knows to be live: the
+/// credentials it saves, and the identity the relay authenticates with now
+/// ([`set_identity`]), never the startup one.
 ///
 /// The write itself ([`super::config_file::write`]) leaves the file as it was
 /// when it fails: a full disk or a quota used to leave a fragment, and the next
@@ -1641,9 +1645,16 @@ fn update_config_file(
 /// Persist the current runtime distribution config into the relay's config.json
 /// so it survives a restart without the manager having to re-push. Best-effort:
 /// a write failure is logged, not fatal (the manager re-pushes on reconnect).
+///
+/// `identity` is the manager section the relay authenticates with now, and it
+/// is written beside the distribution block. Without it a push over a file
+/// that cannot be re-read wrote back the startup snapshot's: a registration
+/// token the manager had consumed, or the secret from before a rotation, which
+/// the next restart presented and was refused with (relay#20).
 fn persist_distribution_config(
     control: Option<&Arc<DistributionControl>>,
     relay_config: &RelayConfig,
+    identity: &ManagerConfig,
     config_path: &PathBuf,
 ) {
     let Some(control) = control else { return };
@@ -1654,6 +1665,7 @@ fn persist_distribution_config(
     let cascade = control.cascade_now();
     let origin_policy = control.origin_policy_now();
     if let Err(e) = update_config_file(config_path, relay_config, |config| {
+        set_identity(config, identity, identity.node_secret.as_deref());
         let dcfg = config
             .distribution
             .get_or_insert_with(crate::config::DistributionConfig::default);
@@ -2048,7 +2060,7 @@ where
             if action_type == "configure_distribution" {
                 let result = match distribution_refusal(&ctx.relay_stats, distribution_control) {
                     Some(why) => Err(why),
-                    None => configure_distribution(distribution_control, relay_config, config_path, action),
+                    None => configure_distribution(distribution_control, relay_config, &creds.config, config_path, action),
                 };
                 let ack = serde_json::json!({
                     "type": "command_ack",
@@ -2266,12 +2278,18 @@ fn persist_node_secret(
     node_secret: &str,
 ) -> Result<(), String> {
     update_config_file(config_path, relay_config, |config| {
-        if let Some(ref mut mgr) = config.manager {
-            mgr.registration_token = identity.registration_token.clone();
-            mgr.node_id = identity.node_id.clone();
-            mgr.node_secret = Some(node_secret.to_string());
-        }
+        set_identity(config, identity, Some(node_secret));
     })
+}
+
+/// Write `identity`'s node ID and registration token, and `node_secret`, into
+/// `config`'s manager section, leaving its URLs and TLS settings as they are.
+fn set_identity(config: &mut RelayConfig, identity: &ManagerConfig, node_secret: Option<&str>) {
+    if let Some(mgr) = config.manager.as_mut() {
+        mgr.registration_token = identity.registration_token.clone();
+        mgr.node_id = identity.node_id.clone();
+        mgr.node_secret = node_secret.map(str::to_string);
+    }
 }
 
 #[cfg(test)]
@@ -2317,7 +2335,14 @@ mod persistence_tests {
         assert_eq!(m.registration_token, None, "the used token must be cleared");
 
         // 2. The manager pushes a distribution config. `startup` is passed on
-        //    purpose — it is the stale snapshot the old code always used.
+        //    purpose — it is the stale snapshot the old code always used —
+        //    beside the identity the handler passes, the one registration set.
+        let live = ManagerConfig {
+            registration_token: None,
+            node_id: Some("node-1".into()),
+            node_secret: Some("the-secret".into()),
+            ..startup.manager.clone().unwrap()
+        };
         let control = DistributionControl::new(
             RuntimeDistConfig::from_config(&DistributionConfig::default(), None),
             vec![],
@@ -2326,7 +2351,7 @@ mod persistence_tests {
             public_base_url: Some("https://relay.example".into()),
             ..Default::default()
         });
-        persist_distribution_config(Some(&control), &startup, &path);
+        persist_distribution_config(Some(&control), &startup, &live, &path);
 
         // 3. Both must be on disk.
         let after_push: RelayConfig =
@@ -2678,6 +2703,12 @@ mod redaction_tests {
 
     const TOKEN_SECRET: &str = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
 
+    /// The identity a push is persisted beside, for a relay whose config has
+    /// no manager section to write it into.
+    fn no_identity() -> ManagerConfig {
+        super::rotation_tests::manager_config(None, None)
+    }
+
     fn source(stream: &str, url: &str, token: Option<&str>) -> CascadeSource {
         CascadeSource {
             upstream_whep_url: url.into(),
@@ -2972,7 +3003,7 @@ mod redaction_tests {
                 { "upstream_whep_url": "http://up.example/whep/new", "local_stream": "new", "token": REDACTED }
             ],
         });
-        configure_distribution(Some(&control), &startup, &path, &refused)
+        configure_distribution(Some(&control), &startup, &no_identity(), &path, &refused)
             .expect_err("an unrestorable marker refuses the push");
         let rt = control.load();
         assert_eq!(rt.token_secret.as_deref(), Some(TOKEN_SECRET), "the old secret stays live");
@@ -2987,7 +3018,7 @@ mod redaction_tests {
         // The same push without the bad row lands, live and on disk.
         let mut accepted = refused.clone();
         accepted["cascade_sources"] = serde_json::json!([]);
-        configure_distribution(Some(&control), &startup, &path, &accepted).expect("accepted");
+        configure_distribution(Some(&control), &startup, &no_identity(), &path, &accepted).expect("accepted");
         assert_eq!(control.load().token_secret.as_deref(), Some(NEW_SECRET));
         assert_eq!(on_disk().as_deref(), Some(NEW_SECRET));
     }
@@ -3170,7 +3201,7 @@ mod redaction_tests {
             for (k, v) in previous.as_object().unwrap() {
                 action[k] = v.clone();
             }
-            let err = configure_distribution(Some(&control), &startup, &path, &action)
+            let err = configure_distribution(Some(&control), &startup, &no_identity(), &path, &action)
                 .expect_err("the push is refused whole");
             assert!(err.contains(reason), "{action}: {err}");
             let rt = control.load();
@@ -3208,6 +3239,7 @@ mod redaction_tests {
         configure_distribution(
             Some(&control),
             &startup,
+            &no_identity(),
             &path,
             &serde_json::json!({
                 "type": "configure_distribution",
@@ -3230,7 +3262,7 @@ mod redaction_tests {
             previous: Some(Some((PREVIOUS.into(), now - 1))),
             ..Default::default()
         });
-        persist_distribution_config(Some(&control), &startup, &path);
+        persist_distribution_config(Some(&control), &startup, &no_identity(), &path);
         let disk = on_disk();
         assert!(disk.previous_token_secret.is_none() && disk.previous_token_until.is_none());
         assert_eq!(disk.token_secret.as_deref(), Some(OWN), "the relay's own key stays");
@@ -3748,6 +3780,81 @@ mod rotation_tests {
         assert_eq!(after_restart["node_id"], "node-9", "{after_restart}");
         assert_eq!(after_restart["node_secret"], NEW, "{after_restart}");
         assert!(on_disk.registration_token.is_none(), "the consumed token was written back");
+    }
+
+    /// A distribution push is saved with the identity the relay authenticates
+    /// with now. Over a file that could not be re-read it used to be saved
+    /// with the startup config's (relay#20): for a relay that registered and
+    /// then rotated since it started, the consumed registration token and no
+    /// node ID or secret at all, which the next restart presented and was
+    /// refused with.
+    #[tokio::test]
+    async fn a_distribution_push_over_an_unreadable_file_keeps_the_identity_the_relay_holds() {
+        use crate::config::DistributionConfig;
+        use crate::distribution_control::RuntimeDistConfig;
+
+        let mut relay = Relay::new(manager_config(None, Some("one-time-token")));
+        let mut creds = relay.credentials();
+        let (_, ()) = relay
+            .session(&mut creds, |mut ws| async move {
+                let register_ack = serde_json::json!({
+                    "type": "register_ack",
+                    "payload": { "node_id": "node-9", "node_secret": "issued-secret" }
+                });
+                authenticate(&mut ws, register_ack).await;
+            })
+            .await;
+        let (_, ack) = relay
+            .session(&mut creds, |mut ws| async move {
+                authenticate(&mut ws, auth_ok()).await;
+                rotate(&mut ws, NEW).await
+            })
+            .await;
+        assert_eq!(ack["success"], true, "{ack}");
+        std::fs::write(&relay.config_path, "{ not json").unwrap();
+
+        let control = DistributionControl::new(
+            RuntimeDistConfig::from_config(&DistributionConfig::default(), None),
+            vec![],
+        );
+        let (relay_io, manager_io) = tokio::io::duplex(1 << 20);
+        let relay_ws = WebSocketStream::from_raw_socket(relay_io, Role::Client, None).await;
+        let mut manager_ws = answer(manager_io).await;
+        let (mut ws_write, _ws_read) = relay_ws.split();
+        let push = serde_json::json!({
+            "type": "command",
+            "payload": {
+                "command_id": "c1",
+                "action": { "type": "configure_distribution", "public_base_url": "https://relay.example" }
+            }
+        });
+        handle_manager_message(
+            &push.to_string(),
+            &relay.ctx,
+            &relay.relay_config,
+            &relay.config_path,
+            &mut ws_write,
+            Some(&control),
+            &mut creds,
+        )
+        .await
+        .expect("the ack is written");
+        assert_eq!(recv(&mut manager_ws).await["payload"]["success"], true);
+
+        let text = std::fs::read_to_string(&relay.config_path).unwrap();
+        let on_disk = serde_json::from_str::<RelayConfig>(&text).unwrap();
+        let after_restart = build_auth_message(on_disk.manager.as_ref().unwrap())["payload"].clone();
+        assert_eq!(after_restart["node_id"], "node-9", "{after_restart}");
+        assert_eq!(after_restart["node_secret"], NEW, "{after_restart}");
+        assert!(
+            on_disk.manager.as_ref().unwrap().registration_token.is_none(),
+            "the consumed token was written back"
+        );
+        assert_eq!(
+            on_disk.distribution.and_then(|d| d.public_base_url).as_deref(),
+            Some("https://relay.example"),
+            "the push itself did not land"
+        );
     }
 
     /// The reconnect loop itself, not only one session, carries what a session
