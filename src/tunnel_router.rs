@@ -13,6 +13,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::bind_hold::{Asker, BindHolds, Bounds, HeldBind, Lasts, NotHeld};
 use crate::protocol::{TunnelDirection, TunnelProtocol};
 use crate::stats::{Counted, DepartedTunnels, TunnelStats, TunnelStatsSnapshot, TunnelTotals};
 
@@ -220,6 +221,9 @@ pub struct TunnelRouter {
     /// (backwards-compatible permissive mode). Driven by
     /// `RelayConfig::require_bind_auth`.
     require_bind_auth: bool,
+    /// The binds held for tokens that a manager is to send this relay again
+    /// after it starts ([`Self::hold`]).
+    holds: Arc<BindHolds>,
 }
 
 impl TunnelRouter {
@@ -231,7 +235,61 @@ impl TunnelRouter {
             departed: DepartedTunnels::default(),
             authorized_tokens: DashMap::new(),
             require_bind_auth,
+            holds: Arc::default(),
         }
+    }
+
+    /// The relay has just started and a manager is to send it its tokens:
+    /// from now on, for a while, a bind of a tunnel the relay has no tokens for
+    /// is held rather than refused ([`Self::hold`]).
+    pub fn expect_tokens_from_manager(&self) {
+        self.holds.open(Bounds::default());
+    }
+
+    /// [`Self::expect_tokens_from_manager`], within `bounds`.
+    #[cfg(test)]
+    pub(crate) fn expect_tokens_from_manager_within(&self, bounds: Bounds) {
+        self.holds.open(bounds);
+    }
+
+    /// The relay has authenticated with the manager, which sends it its tokens
+    /// now: binds are held only a while longer.
+    pub fn manager_authenticated(&self) {
+        self.holds.manager_authenticated();
+    }
+
+    /// A place for a bind of `tunnel_id` from `asker` to wait in for the
+    /// tunnel's tokens, for as long as `lasts` says, rather than be refused: if
+    /// binds are refused for want of any tokens, the tunnel has none, and the
+    /// manager is still to send this relay what it held before it started
+    /// ([`crate::bind_hold`]). A bind whose token does not match those the
+    /// tunnel has is not held, nor one that any bind of the tunnel would be
+    /// granted.
+    pub fn hold(&self, tunnel_id: Uuid, asker: Asker, lasts: Lasts) -> Result<HeldBind, NotHeld> {
+        if !self.require_bind_auth || self.authorized_tokens.contains_key(&tunnel_id) {
+            return Err(NotHeld::NotNow);
+        }
+        self.holds.hold(tunnel_id, asker, lasts)
+    }
+
+    /// Wait until the tunnel `held` is held for has its tokens, or `held` has
+    /// run out.
+    pub async fn wait_for_tokens(&self, held: &HeldBind) {
+        let tunnel_id = held.tunnel_id();
+        held.wait(|| self.authorized_tokens.contains_key(&tunnel_id)).await;
+    }
+
+    /// How many binds are held for their tokens now.
+    #[cfg(test)]
+    pub(crate) fn held_binds(&self) -> usize {
+        self.holds.held()
+    }
+
+    /// Whether a bind of a tunnel without tokens would be held now, on a relay
+    /// that refuses such binds.
+    #[cfg(test)]
+    pub(crate) fn holds_binds(&self) -> bool {
+        self.holds.is_open()
     }
 
     /// Register expected bind tokens for a tunnel (called by manager authorize_tunnel command).
@@ -251,6 +309,8 @@ impl TunnelRouter {
         let ingress_token = TokenDigest::of(ingress_token);
         let egress_token = TokenDigest::of(egress_token);
         self.authorized_tokens.insert(tunnel_id, AuthorizedTunnel { ingress_token, egress_token });
+        // After the tokens are in, so that a bind held for them finds them.
+        self.holds.authorized(&tunnel_id);
         // After the tokens are in. `bind` asks for them under the tunnel's
         // lock, so one that got by without is in the tunnel by now.
         let Some(mut state) = self.tunnels.get_mut(&tunnel_id) else {

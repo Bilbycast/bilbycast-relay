@@ -9,6 +9,9 @@
 //! that wires these modules together at startup.
 
 pub mod api;
+/// Binds held for their tunnel's tokens while a relay that has just started
+/// waits for the manager to send them again.
+pub mod bind_hold;
 pub mod config;
 #[cfg(feature = "viewer-distribution")]
 pub mod distribution;

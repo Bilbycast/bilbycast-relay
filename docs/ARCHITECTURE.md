@@ -280,6 +280,9 @@ Pinned by `session::bound_sender_tests` (real QUIC on loopback), the counts by
 The relay holds the bind tokens in memory only, so after a restart it has none
 until the manager has sent them again, and by then the edges are usually back.
 With `require_bind_auth: false` any bind and any `Register` is taken meanwhile.
+With it on, a QUIC bind is held for its tunnel's tokens for a while and answered
+when they come (§ Stopping, Binds Held for Their Tokens), and a `Register` is
+refused until they have.
 The relay remembers what each showed (the SHA-256 of its token, compared in
 constant time), on every holder of a side and on each connection that a bind
 without its token took a side from. When `authorize_tunnel` comes:
@@ -449,27 +452,42 @@ edge leaving.
 Edges back within a second or two meet the window of § Tokens That Come After
 the Binds. Under `require_bind_auth: true` the restarted relay holds no bind
 token until the manager has sent each tunnel's `authorize_tunnel` again, which
-it does one tunnel at a time, waiting for each ack, once the relay's link to it
-is up — and the relay's QUIC listener is up before that link has even dialled.
-An edge that binds first is answered `TunnelDown { reason: "bind authentication
-failed" }`, and the relay raises a Warning `Tunnel bind rejected: invalid token`
-for each such bind. The relay keeps nothing of a refused bind, so the token,
-when it comes, reaches only an edge that binds again, and what an edge does
+it does once the relay's link to it is up — and the relay's QUIC listener is up
+before that link has even dialled. So the relay holds the bind of a tunnel it
+has no tokens for, rather than refuse it, as long as the manager may still send
+them (§ Binds Held for Their Tokens, below): the bind is answered when the
+tunnel's authorization comes, checked against it as any bind is, and refused as
+before — `TunnelDown { reason: "bind authentication failed" }` and a Warning
+`Tunnel bind rejected: invalid token` — only if it has not come by the time
+binds are held no more: 30 s after the relay authenticated with the manager, or
+60 s after its start while it has not, and `bind_hold::HOLD` (12 s) after the
+bind at least. Every edge release waits for the answer to its first bind on a
+connection without a limit, so a held bind needs nothing of the edge, and its
+tunnel is up within a round trip of the authorization, with no event. When the
+authorization does not come in time, what an edge does with the refusal
 depends on its release:
 
 | Edge | On the refusal |
 |---|---|
-| after v0.118.0 | a Warning (`Tunnel bind refused by a relay that has just restarted`) once, and a bind every second for the 15 s after the close: up within a second of its token |
-| v0.118.0 | a Critical `Tunnel bind rejected by relay`, and at once the tunnel's other relay; with one relay, this one again after its doubling wait (1, 2, 4 s and on, to 60 s) |
+| after v0.118.0 | it comes past the 15 s after the close that the edge takes as the relay's restart, so as any refusal: a Critical `Tunnel bind rejected by relay` once, and the tunnel's other relay, or with one relay this one again after its doubling wait. Within those 15 s (a bind the relay had no room to hold, below) it is a Warning (`Tunnel bind refused by a relay that has just restarted`) once, and a bind every second |
+| v0.118.0 | a Critical `Tunnel bind rejected by relay`, and at once the tunnel's other relay; with one relay, this one again after its doubling wait (1, 2, 4 s and on, to 60 s). A tunnel with two relays reaches its other relay later than it did when the relay refused at once: when binds are held no more |
 | up to v0.117.0 | nothing: it does not read the refusal (§ What an Edge Is Told), raises no event and tries no other relay. The tunnel stays `connecting` on this relay until that connection ends — an edge restart, the manager's `disconnect_edge`, or this relay's next stop |
 
-Up to v0.21.0 the edges' 25 s idle timeout hid the window on a quick restart:
-they were rarely back before the tokens. **So upgrade every edge that carries
-QUIC relay tunnels past v0.117.0 before restarting a relay on this release with
-`require_bind_auth: true`**, which is the order managers, then edges, then
-relays. The restart that upgrades the relay is no more exposed than before,
-because the binary it stops is the older one, which closes nothing; every
-restart after it is.
+The authorization comes in time unless the manager cannot be reached within a
+minute of the relay's start, no longer has the tunnel (it was deleted while the
+relay was down), or sends several hundred tunnels' authorizations one at a time
+over a long round trip: a manager after v0.93.0 sends a relay sixteen at a
+time, each as the relay answers one, and an older one sends them one after
+another, each waiting for its ack — about 500 tunnels at a 50 ms round trip
+fill the 30 s.
+
+Up to v0.21.0 the relay closed nothing at its stop: the edges' 25 s idle
+timeout hid the window on a quick restart, since they were rarely back before
+the tokens. Nothing needs upgrading first for the hold, which works with every
+edge and manager release, but a manager after v0.93.0 keeps a relay with
+several hundred tunnels well inside it, so upgrade the manager before such a
+relay far from it. The restart that upgrades the relay is not exposed either
+way, because the binary it stops is the older one, which closes nothing.
 
 The native plain-UDP plane needs nothing: it holds no connection to close. An
 edge's next `Register` to a stopped relay is refused (ICMP port unreachable),
@@ -578,6 +596,68 @@ another secret, or none, does not) and
 `tests/shutdown.rs` (`a_relay_killed_and_restarted_resets_every_edge_connection`,
 and under `viewer-distribution`
 `a_relay_killed_and_restarted_resets_every_distribution_ingest_connection`).
+
+### Binds Held for Their Tokens
+
+`bind_hold.rs`, with the control loop of `session.rs`. A relay whose
+`require_bind_auth` is on and that has a manager to send it its tokens
+(`manager.enabled`) holds binds from its start
+(`TunnelRouter::expect_tokens_from_manager`, called before the QUIC listener is
+up) until `AFTER_MANAGER` (30 s) after it first authenticated with the manager,
+or `BEFORE_MANAGER` (60 s) after the start while it has not; a manager link
+that authenticates later, or again, opens nothing. A relay with no manager
+holds nothing, since nothing would send the tokens, and neither does one that
+takes binds without them.
+
+Only the want of any tokens is waited out. A bind of a tunnel that has tokens is
+answered at once, refused if it does not show its side's. A held bind is a task
+on its connection waiting for its tunnel's `authorize_tunnel`
+(`TunnelRouter::authorize_tunnel` wakes it once the tokens are in) or for its
+hold to run out, after which the control loop answers it as it answers any bind,
+between the messages it reads. Meanwhile the connection is served as before:
+its pings, its other binds and its data. A held bind goes unanswered, its place
+given back, when its side is unbound or bound again on its connection, and when
+the connection ends.
+
+How long a bind is held is what its edge waits for (`bind_hold::Lasts`). A
+connection's first bind of a side — or one that takes the place of a held
+first bind — is held until binds are held no more, and `HOLD` (12 s) at least:
+every edge release waits for that answer without a limit, and an edge up to
+v0.117.0 never reads a refusal, so a hold that ended sooner would strand it
+while the tokens are still on their way (a manager link that takes longer than
+12 s, a manager starting with the relay on its host, an older manager sending
+several hundred one at a time). When the relay authenticates with the manager
+the window moves, and those binds are let go when it closes, sooner or later
+than they would have been, so none is held past the later of 90 s after the
+start and 12 s after it was asked for. A bind of a side its connection has had
+answered, or has unbound, is held `HOLD` at most: an edge from v0.118.0 on
+binds a side again when the relay removes it, and gives that answer up after
+15 s (`REBIND_ANSWER_TIMEOUT`), closing the connection.
+
+At most `MAX_HELD` (4096) binds are held on the relay,
+`MAX_HELD_PER_CONNECTION` (16) on one connection, and on one address as many
+as it may have connections (`max_connections_per_ip`, default 64): an edge
+binds one tunnel on each connection, so the address's share holds all of an
+address's edges, and filling the relay takes 64 addresses at the default
+rather than four. Addresses are counted whole, as the connection cap counts
+them, so an IPv6 /64 is as many addresses as it has. A bind past any of the
+three is refused at once, as before, and the relay raises a Warning `Tunnel bind
+not held for its tokens: no room` (error code `relay_dos_suspect`, at most one
+in 10 s, `NO_ROOM_REPORT_INTERVAL`, counting those since), since otherwise
+somebody who filled the room would be seen only in the refusals of the edges it
+kept out, which look like bad tokens. A held bind counts against
+`max_tunnels_per_connection` as a bound side does. None of the bounds is
+configuration of its own.
+
+The native plain-UDP plane holds nothing. Its refusal is silence (a `Register`
+that fails its token gets no `Ack`), which no edge takes as final: each sends
+its `Register` again every 5 s, or every second while it searches, so its slot
+is latched at the first one after the tokens.
+
+Pinned by `session::held_bind_tests` (real QUIC on loopback),
+`bind_hold::tests`, `manager::client::held_bind_window_tests` and
+`a_strict_relay_holds_a_bind_until_its_manager_sends_the_tokens` in
+`tests/shutdown.rs` (the relay binary).
 
 ## The Per-Connection Cap
 
