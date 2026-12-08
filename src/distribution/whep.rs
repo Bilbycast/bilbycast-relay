@@ -25,6 +25,7 @@ use str0m::media::{Frequency, MediaTime};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::es::{EsFrame, EsKind};
 use super::hub::{DistributionHub, StreamSubscription};
@@ -48,14 +49,16 @@ pub struct ViewerHandle {
 }
 
 /// Create a WHEP viewer session from an SDP offer, answer it, and spawn the
-/// per-viewer send loop. Returns the answer SDP + a session id + a cancel
-/// token scoped to this one viewer.
+/// per-viewer send loop on `tasks`, the distribution service's, which its stop
+/// waits for. Returns the answer SDP + a session id + a cancel token scoped to
+/// this one viewer.
 pub async fn create_and_spawn_viewer(
     hub: Arc<DistributionHub>,
     stream_id: String,
     offer_sdp: &str,
     public_ip: Option<IpAddr>,
     parent_cancel: CancellationToken,
+    tasks: &TaskTracker,
     events: EventSender,
 ) -> Result<ViewerHandle> {
     // ICE-Lite server role. Bind to the public IP if pinned so the per-packet
@@ -83,7 +86,7 @@ pub async fn create_and_spawn_viewer(
     let loop_cancel = cancel.clone();
     let loop_stream = stream_id.clone();
     let loop_sid = session_id.clone();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         // Cancel our own token however this task ends — natural exit (viewer
         // disconnect / ingest gone) or a panic unwinding out of str0m — so any
         // lifecycle watcher (the per-IP reaper, the session registry cleanup)
@@ -280,8 +283,12 @@ async fn send_to_viewer(
     // close_notify — and the viewer's player learns at once that the stream
     // has gone and can come back for the next push, rather than finding out
     // when ICE fails on a session the relay has dropped. Its stream used to
-    // close never, and the viewer stayed connected to nothing.
-    if end == ViewerEnd::StreamClosed {
+    // close never, and the viewer stayed connected to nothing. A relay that
+    // stops does the same, so that its players go to it again (or to another)
+    // at once; up to v0.21.0 it exited with every session open, and a player
+    // learnt only when ICE gave up. A client's `DELETE` needs no close: the
+    // client asked.
+    if matches!(end, ViewerEnd::StreamClosed | ViewerEnd::Stopped) {
         session.close();
         session.drain_outputs().await;
     }

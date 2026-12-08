@@ -393,19 +393,30 @@ async fn relay() -> Result<()> {
     // A failure here costs distribution and nothing else: the watcher logs
     // it, withdraws the subsystem's capabilities and raises a Critical event,
     // and the forwarder keeps running (relay#15).
+    //
+    // The relay's stop cancels it (below), and it then closes what it holds.
     #[cfg(feature = "viewer-distribution")]
-    if let Some(control) = distribution_control.clone() {
+    let distribution = distribution_control.clone().map(|control| {
         let dist_cfg = config.distribution.clone().unwrap_or_default();
         let hub = Arc::new(distribution::hub::DistributionHub::new());
         let cancel = tokio_util::sync::CancellationToken::new();
         let events = event_sender.clone();
         let dist_stats = relay_stats.clone();
+        let keys = server::EndpointKeys::of(&config);
         tracing::info!("viewer-distribution subsystem enabled");
+        let run = cancel.clone();
         let handle = tokio::spawn(async move {
-            distribution::run_distribution(dist_cfg, control, hub, cancel, events, dist_stats).await
+            distribution::run_distribution(dist_cfg, control, hub, run, events, dist_stats, keys)
+                .await
         });
-        supervise::watch_distribution(handle, relay_stats.clone(), event_sender.clone());
-    }
+        let watcher = supervise::watch_distribution(
+            handle,
+            stop_rx.clone(),
+            relay_stats.clone(),
+            event_sender.clone(),
+        );
+        (cancel, watcher)
+    });
 
     #[cfg(not(feature = "viewer-distribution"))]
     if config.distribution.as_ref().map(|d| d.enabled).unwrap_or(false) {
@@ -448,14 +459,30 @@ async fn relay() -> Result<()> {
     // stopped, but from here it refuses `rotate_secret`: the process may exit
     // before a rotation's answer leaves. Said here, and not only by the QUIC
     // server as it closes, so that holds whatever ended the relay.
+    //
+    // Viewer distribution, when it runs, closes what it holds in the same
+    // bound: its WebRTC sessions with a DTLS close_notify, so that players
+    // and publishers come back at once rather than when ICE gives up on them;
+    // its QUIC ES ingest connections with `CLOSE_SHUTTING_DOWN`; and its HTTP
+    // listeners stop accepting and answer what they have been asked. Its
+    // watcher, told by `stop` that the relay is stopping, raises nothing.
     ctx.set_stopping();
     stop.send_replace(true);
+    #[cfg(feature = "viewer-distribution")]
+    let distribution = distribution.map(|(cancel, watcher)| {
+        cancel.cancel();
+        watcher
+    });
     let stopped = async {
         if !quic_handle.is_finished() {
             let _ = quic_handle.await;
         }
         if !api_handle.is_finished() {
             let _ = api_handle.await;
+        }
+        #[cfg(feature = "viewer-distribution")]
+        if let Some(watcher) = distribution {
+            let _ = watcher.await;
         }
     };
     // A second past the QUIC server's own bound, as a backstop.

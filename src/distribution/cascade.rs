@@ -24,6 +24,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use std::collections::HashMap;
 
@@ -38,10 +39,13 @@ use super::whip_ingest::{MAX_RTP_AU_BYTES, republish_from_session};
 /// Supervise the set of cascade pulls, reconciling running WHEP-client tasks
 /// against the (manager-updatable) source list on every change. Keyed by
 /// `local_stream`; a source whose URL/token changed is cancelled + respawned.
+/// The pulls run on `tasks`, the distribution service's, which its stop waits
+/// for, so that each has closed its upstream session first.
 pub async fn run_cascade_supervisor(
     hub: Arc<DistributionHub>,
     control: Arc<DistributionControl>,
     cancel: CancellationToken,
+    tasks: TaskTracker,
 ) {
     let mut rx = control.subscribe_cascade();
     // local_stream -> (source, its cancel token)
@@ -49,7 +53,7 @@ pub async fn run_cascade_supervisor(
 
     loop {
         let sources = rx.borrow_and_update().clone();
-        reconcile_cascade(&hub, &control, &cancel, &mut running, sources);
+        reconcile_cascade(&hub, &control, &cancel, &tasks, &mut running, sources);
         tokio::select! {
             _ = cancel.cancelled() => break,
             changed = rx.changed() => {
@@ -66,6 +70,7 @@ fn reconcile_cascade(
     hub: &Arc<DistributionHub>,
     control: &Arc<DistributionControl>,
     parent_cancel: &CancellationToken,
+    tasks: &TaskTracker,
     running: &mut HashMap<String, (CascadeSource, CancellationToken)>,
     sources: Vec<CascadeSource>,
 ) {
@@ -92,19 +97,25 @@ fn reconcile_cascade(
         running.insert(k, (src.clone(), child.clone()));
         let hub = hub.clone();
         let public_ip = control.load().public_ip;
-        tokio::spawn(async move {
-            run_cascade(hub, src, public_ip, child).await;
+        let service = parent_cancel.clone();
+        tasks.spawn(async move {
+            run_cascade(hub, src, public_ip, child, service).await;
         });
     }
 }
 
 /// Run one cascade pull, reconnecting on failure until cancelled. The upstream
 /// stream may not exist yet (its edge not connected) — we keep retrying.
+///
+/// `cancel` is this pull's token, which its withdrawal fires; `service` is the
+/// distribution service's, whose stop also closes the pull's upstream session
+/// ([`republish_from_session`]).
 pub async fn run_cascade(
     hub: Arc<DistributionHub>,
     source: CascadeSource,
     public_ip: Option<IpAddr>,
     cancel: CancellationToken,
+    service: CancellationToken,
 ) {
     // The URL can carry the upstream viewer token (`?token=`), so it is logged
     // redacted, like everything else that leaves the process.
@@ -118,7 +129,7 @@ pub async fn run_cascade(
         if cancel.is_cancelled() {
             break;
         }
-        match cascade_attempt(&hub, &source, public_ip, &cancel, SETUP_DEADLINE).await {
+        match cascade_attempt(&hub, &source, public_ip, &cancel, &service, SETUP_DEADLINE).await {
             Ok(()) => tracing::info!(
                 "cascade '{}': upstream closed; will reconnect",
                 source.local_stream
@@ -136,12 +147,14 @@ pub async fn run_cascade(
 
 /// One pull: offer, exchange, connect within `setup_deadline`, republish until
 /// the upstream goes. `Err` for anything that failed before media flowed,
-/// `Ok` once a connected pull ends (or ICE gives up during setup).
+/// `Ok` once a connected pull ends (or ICE gives up during setup), or once
+/// `cancel` fires, the exchange with the upstream included.
 async fn cascade_attempt(
     hub: &DistributionHub,
     source: &CascadeSource,
     public_ip: Option<IpAddr>,
     cancel: &CancellationToken,
+    service: &CancellationToken,
     setup_deadline: Duration,
 ) -> Result<()> {
     let bind_addr = match public_ip {
@@ -158,9 +171,14 @@ async fn cascade_attempt(
         .create_offer(true, true, false)
         .context("create cascade offer")?;
 
-    let answer = whep_post(&source.upstream_whep_url, source.token.as_deref(), &offer)
-        .await
-        .context("upstream WHEP exchange")?;
+    // Up to 20 s against an upstream that does not answer, which a stop must
+    // not wait out.
+    let answer = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        answer = whep_post(&source.upstream_whep_url, source.token.as_deref(), &offer) => {
+            answer.context("upstream WHEP exchange")?
+        }
+    };
 
     client
         .apply_answer(&answer, pending)
@@ -177,7 +195,7 @@ async fn cascade_attempt(
     // The local stream ends with this pull, its viewers with it — unless a
     // newer ingest has taken it from this one (see `Publisher`).
     let publisher = hub.claim(&source.local_stream);
-    republish_from_session(client, &publisher, cancel, MAX_RTP_AU_BYTES).await;
+    republish_from_session(client, &publisher, cancel, service, MAX_RTP_AU_BYTES).await;
     match publisher.end() {
         StreamEnd::Closed => {}
         StreamEnd::HeldByAnother => tracing::info!(
@@ -331,6 +349,7 @@ mod tests {
                 &source,
                 Some("127.0.0.1".parse().unwrap()),
                 &cancel,
+                &cancel,
                 Duration::from_millis(500),
             ),
         )
@@ -341,6 +360,50 @@ mod tests {
             format!("{err:#}").contains("did not complete ICE"),
             "{err:#}"
         );
+        assert!(hub.get("down").is_none(), "nothing was registered");
+    }
+
+    /// A pull cancelled while its upstream has not answered the offer ends at
+    /// once, so the relay's stop is not held up by the 10 s connect and 10 s
+    /// read `whep_post` allows. Before, it waited them out.
+    #[tokio::test]
+    async fn a_cancelled_pull_does_not_wait_for_its_upstream_to_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            // Take the request and answer nothing.
+            let (conn, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(conn);
+        });
+
+        let hub = DistributionHub::new();
+        let source = CascadeSource {
+            upstream_whep_url: format!("http://{addr}/whep/up"),
+            local_stream: "down".to_string(),
+            token: None,
+        };
+        let cancel = CancellationToken::new();
+        let attempt = cascade_attempt(
+            &hub,
+            &source,
+            Some("127.0.0.1".parse().unwrap()),
+            &cancel,
+            &cancel,
+            SETUP_DEADLINE,
+        );
+        let stop = async {
+            accepted.await.unwrap();
+            cancel.cancel();
+        };
+        let (ended, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(attempt, stop)
+        })
+        .await
+        .expect("a cancelled pull must end without its upstream's answer");
+        ended.expect("a cancelled pull is no failed attempt");
         assert!(hub.get("down").is_none(), "nothing was registered");
     }
 

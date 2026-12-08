@@ -66,7 +66,13 @@ they are not either/or.
 - **QUIC ES ingest** (optional, lower overhead): a future edge output can ship
   already-encoded H.264+Opus elementary frames over a dedicated QUIC endpoint
   (`ALPN bilbycast-distribution`, default `:4486`). Wire format in
-  `src/distribution/ingest.rs`. Not required — WHIP-in works today.
+  `src/distribution/ingest.rs`. Not required — WHIP-in works today. Its
+  connections are closed with `CLOSE_SHUTTING_DOWN` (2) when the relay stops,
+  as the forwarder's are, and with code 0 and `distribution stopped` when
+  distribution stops while the relay runs (it is not coming back until the
+  relay is restarted); a relay killed and started again with its node secret
+  answers a client's next packet on one with a stateless reset (see
+  [When the relay stops](#when-the-relay-stops)).
 - **Keyframe cache**: the relay caches the last IDR access unit per stream, so a
   late-joining viewer decodes immediately instead of waiting for the source's
   next IDR.
@@ -176,16 +182,25 @@ So roll out in this order:
 Distribution is optional beside the forwarder, and a failure in it costs
 distribution and nothing else. If the subsystem cannot start — an origin root
 the service user cannot write, an HTTP or ingest address already taken — or
-stops later, the relay logs `viewer-distribution subsystem stopped: <reason>`,
-raises a Critical `relay_distribution_stopped` event naming the reason, stops
+stops later while the relay runs, the relay logs `viewer-distribution
+subsystem stopped: <reason>`, raises a Critical `relay_distribution_stopped`
+event naming the reason, stops
 advertising `viewer-distribution`, `origin-policy`, `token-keyring` and
 `live-streams`, refuses every `configure_distribution` push from then on (so
 the manager keeps a drop or a clip expiry it sends as owed, rather than
 settling one that went nowhere), and reports `"distribution": "stopped"` on
-its public `/health` and `distribution_error` on its manager health. QUIC and
-native-UDP tunnels carry on. Before relay#15 the same failure exited the whole
-process, and on 2026-09-22 a root-owned `/var/lib/bilbycast/relay/origin` put
-a production relay that used no distribution at all into a restart loop.
+its public `/health` and `distribution_error` on its manager health. Each
+QUIC ES ingest connection it held is closed with code 0 and the reason
+`distribution stopped`, not with the `CLOSE_SHUTTING_DOWN` a relay's stop
+sends, which a client that knows the code would take for a restart that is not
+coming. QUIC and native-UDP tunnels carry on. Before relay#15 the same failure
+exited the whole process, and on 2026-09-22 a root-owned
+`/var/lib/bilbycast/relay/origin` put a production relay that used no
+distribution at all into a restart loop.
+
+The relay's own stop ends the subsystem too, which is none of this: it
+closes what it holds and is logged, not reported (see
+[When the relay stops](#when-the-relay-stops)).
 
 The subsystem is not retried in-process: fix the cause (for that one,
 `chown -R bilbycast-relay: /var/lib/bilbycast/relay/origin`) and restart the
@@ -270,19 +285,27 @@ ends on whichever comes first:
   completes ICE and DTLS, such as one with no `a=candidate` lines from a peer
   that never sends STUN, which ICE-Lite would otherwise wait on for ever. WHIP
   ingest sessions and cascade pulls have the same deadline.
+- **The relay stopping** — SIGTERM or SIGINT. The relay sends the viewer an
+  RTCP BYE and a DTLS close_notify, as when its stream closes, so its player
+  learns at once and comes back by its own back-off, to this relay once it is
+  up again or to another (see [When the relay stops](#when-the-relay-stops)).
+  A session still setting up is dropped: it has no DTLS to close.
 
 A WHIP ingest session ends the same ways — on a `DELETE`, the publisher
-closing the connection, or `SETUP_DEADLINE` — except that it ends on ICE's
-first disconnect, with no grace.
+closing the connection, `SETUP_DEADLINE`, or the relay stopping (closed as a
+viewer is) — except that it ends on ICE's first disconnect, with no grace.
 
 A cascade pull has no `DELETE`: it is a WHEP client this relay runs. It ends
 when its entry in `distribution.cascade_sources` is removed or changed (a
 changed one starts again at once), when the relay stops, when the upstream
 closes the connection, on ICE's first disconnect, or at `SETUP_DEADLINE`. On
 the last three, and when its offer fails (an unreachable upstream, say), it
-tries again 3 s later. It sends the upstream no `DELETE` either, so the
-upstream relay reaps the pull's session the way it reaps any viewer that
-leaves without one.
+tries again 3 s later. It sends the upstream no `DELETE` either. When the
+relay stops it closes the session (RTCP BYE and DTLS close_notify), so the
+upstream relay ends it and frees the per-IP slot at once, and a pull still
+waiting for the upstream's answer to its offer gives up at once. Otherwise —
+an entry removed or changed — the upstream relay reaps the pull's session the
+way it reaps any viewer that leaves without a `DELETE`, about 30 s later.
 
 Before, a publisher or upstream that closed the connection without a
 `DELETE` ended nothing: str0m goes inert after a close_notify, so the ingest
@@ -293,6 +316,37 @@ The relay logs each viewer's end with its reason (`WHEP viewer '…' closed
 `stream closed`, …), and each `DELETE` as it arrives, with the address it
 came from and the viewer's (`WHEP viewer '…' deleted by 203.0.113.9:51234
 (viewer 198.51.100.7)`) — anyone holding a session's id can delete it.
+
+### When the relay stops
+
+On SIGTERM (systemd's stop) or SIGINT the relay stops distribution with
+everything else, and distribution closes what it holds before the process
+exits, within the relay's 2 s bound (`shutdown::GRACE`; `docs/ARCHITECTURE.md`
+§ Stopping):
+
+- every WHEP viewer, WHIP ingest and cascade pull is sent an RTCP BYE and a
+  DTLS close_notify: a player or a publisher ends its session at once and comes
+  back by its own back-off (the `/watch` player after its first 1 s), and a
+  cascade's upstream relay frees the pull's slot at once;
+- every QUIC ES ingest connection is closed with `CLOSE_SHUTTING_DOWN` (2) and
+  the reason `relay shutting down`, the code and reason an edge's tunnel
+  connection gets, and each raises its usual `distribution ingest closed` Info
+  event;
+- the HTTP listener stops accepting and answers the requests it has.
+
+The stop is not a failure: no `relay_distribution_stopped` event is raised, and
+health keeps the distribution capabilities until the process exits. Up to
+v0.21.0 the relay left all of it to the process's exit: players and publishers
+found out when ICE gave up on the relay, about 30 s later, a cascade's upstream
+held the pull's slot as long, and an ES ingest waited out its 25 s idle
+timeout.
+
+A relay that is killed (SIGKILL, the OOM killer, a crash) closes nothing. Its
+WebRTC peers find out when ICE gives up, as before. A QUIC ES ingest client
+finds out sooner from a relay that has a node secret: the restarted relay
+answers its next packet with a stateless reset, because the ingest endpoint's
+keys are derived from the node secret and its address
+(`docs/ARCHITECTURE.md` § A Relay That Did Not Stop).
 
 ### When the stream ends
 

@@ -110,8 +110,10 @@ pub const PEER_UNBOUND: &str = "peer unbound";
 
 /// The QUIC application close code of a connection closed because the process
 /// that closed it is stopping: a relay after v0.21.0 closes every edge's
-/// connection with it on SIGTERM or SIGINT, and an edge after v0.118.0 closes
-/// its tunnels' with it as it stops. Every other close is code 0.
+/// connection, and every distribution ingest connection, with it on SIGTERM or
+/// SIGINT, and an edge after v0.118.0 closes its tunnels' with it as it stops.
+/// Every other close is code 0, a distribution ingest's when distribution stops
+/// and the relay does not included.
 ///
 /// An edge after v0.118.0 that reads it from a relay connects to the tunnel's
 /// other relay at once if it has two, or to the same one after its usual second

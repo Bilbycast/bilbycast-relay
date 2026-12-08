@@ -39,7 +39,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
 use dashmap::DashMap;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tower_http::cors::CorsLayer;
 
 use crate::config::DistributionConfig;
@@ -70,6 +72,10 @@ pub struct DistributionState {
     pub sessions: DashMap<String, ViewerSession>,
     /// Live WHIP ingest sessions, keyed by session id.
     pub ingests: DashMap<String, CancellationToken>,
+    /// The task of every WebRTC session this node runs — WHEP viewers, WHIP
+    /// ingests and cascade pulls — which a stop waits for, so that each has
+    /// sent its close before the relay exits (`run_distribution`).
+    pub tasks: TaskTracker,
     /// Concurrent viewer count per source IP (public-endpoint DoS cap).
     pub viewers_by_ip: DashMap<IpAddr, AtomicU32>,
     pub events: EventSender,
@@ -230,6 +236,7 @@ impl DistributionState {
             cancel,
             sessions: DashMap::new(),
             ingests: DashMap::new(),
+            tasks: TaskTracker::new(),
             viewers_by_ip: DashMap::new(),
             events,
             viewer_metrics: origin::metrics::ViewerMetrics::new(),
@@ -320,13 +327,17 @@ fn follow_manager_storage(
 }
 
 /// Run the whole viewer-distribution subsystem: the ingest listener + the
-/// browser-facing HTTP signaling / origin listeners.
+/// browser-facing HTTP signaling / origin listeners. `keys` are the relay's
+/// QUIC endpoint keys, which the ingest endpoint takes too
+/// ([`crate::server::EndpointKeys`]).
 ///
-/// Returns `Ok` only when `cancel` fires. A listener that stops (or fails to
-/// bind) ends the subsystem with an `Err` naming it, so the caller can report
-/// why distribution went down. Every return cancels `cancel`, so the tasks the
-/// subsystem spawned — telemetry, retention sweep, cascade pulls, the ingest
-/// listener — stop with it rather than outliving it detached.
+/// Returns `Ok` only when `cancel` fires, which is how the relay stops it, and
+/// then only once it has closed what it holds ([`stop_politely`], within
+/// `shutdown::GRACE`). A listener that stops (or fails to bind) ends the
+/// subsystem with an `Err` naming it, so the caller can report why
+/// distribution went down. Every return stops the tasks the subsystem spawned
+/// — telemetry, retention sweep, sessions, cascade pulls, the ingest listener —
+/// so that they do not outlive it detached.
 pub async fn run_distribution(
     config: DistributionConfig,
     control: Arc<DistributionControl>,
@@ -334,7 +345,13 @@ pub async fn run_distribution(
     cancel: CancellationToken,
     events: EventSender,
     relay_stats: Arc<crate::stats::RelayStats>,
+    keys: crate::server::EndpointKeys,
 ) -> Result<()> {
+    // What the subsystem runs stops on a token of its own, which fires with
+    // the relay's stop and at every return, so that the ingest can tell its
+    // clients which of the two closed them.
+    let relay_stop = cancel;
+    let cancel = relay_stop.child_token();
     let _stop_children = cancel.clone().drop_guard();
     let origin_cfg = crate::distribution::origin::OriginConfig {
         root: config
@@ -424,13 +441,15 @@ pub async fn run_distribution(
         let hub = hub.clone();
         let control = control.clone();
         let cancel = cancel.clone();
+        let tasks = state.tasks.clone();
         tokio::spawn(async move {
-            cascade::run_cascade_supervisor(hub, control, cancel).await;
+            cascade::run_cascade_supervisor(hub, control, cancel, tasks).await;
         });
     }
 
     // Start the edge→relay ingest listener (browser-ready ES over QUIC).
     let ingest_cancel = cancel.clone();
+    let ingest_stop = relay_stop.clone();
     let ingest_hub = hub.clone();
     let ingest_config = config.clone();
     let ingest_control = control.clone();
@@ -442,6 +461,8 @@ pub async fn run_distribution(
             ingest_hub,
             ingest_events,
             ingest_cancel,
+            ingest_stop,
+            keys,
         )
         .await
     });
@@ -459,7 +480,7 @@ pub async fn run_distribution(
 
     // Each listener task answers with why it ended, which becomes the
     // subsystem's error unless the subsystem is being shut down.
-    let mut set: tokio::task::JoinSet<String> = tokio::task::JoinSet::new();
+    let mut set: JoinSet<String> = JoinSet::new();
     for addr in http_addrs {
         let router = router.clone();
         let http_cancel = cancel.clone();
@@ -480,23 +501,89 @@ pub async fn run_distribution(
         });
     }
 
-    let stopped = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        ended = set.join_next() => match ended {
+    match until_stopped(&cancel, set, ingest_handle, &state.tasks).await {
+        None => Ok(()),
+        Some(why) => Err(anyhow::anyhow!(why)),
+    }
+}
+
+/// Serve until `cancel` fires, then close what the subsystem holds
+/// ([`stop_politely`]) and answer `None`; or until a listener ends first, and
+/// answer why.
+///
+/// The listeners are cancelled by the same token, and one with nothing to
+/// close — an ingest with no connection (no bilbycast edge opens one today), or
+/// an HTTP listener answering nothing — ends in the poll that sees it. On a
+/// multi-threaded runtime that can be before this one is woken, so `cancel` is
+/// looked at first, and a listener's end seen once it has fired is the stop
+/// too. Were the stop taken for a listener's end, this would return without
+/// closing anything, and the runtime, exiting, would drop the sessions
+/// unannounced.
+async fn until_stopped(
+    cancel: &CancellationToken,
+    mut http: JoinSet<String>,
+    ingest: JoinHandle<Result<()>>,
+    sessions: &TaskTracker,
+) -> Option<String> {
+    // Taken once it has ended: a finished handle is not polled again.
+    let mut ingest = Some(ingest);
+    let ended = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        ended = http.join_next() => Some(match ended {
             Some(Ok(why)) => why,
             Some(Err(join)) => format!("distribution HTTP listener task failed: {join}"),
             None => "no distribution HTTP listener is configured".to_string(),
-        },
-        ended = ingest_handle => match ended {
-            Ok(Ok(())) => "distribution ingest listener stopped".to_string(),
-            Ok(Err(e)) => format!("distribution ingest listener stopped: {e:#}"),
-            Err(join) => format!("distribution ingest listener task failed: {join}"),
-        },
+        }),
+        ended = async { ingest.as_mut().expect("held until it ends").await } => {
+            ingest = None;
+            Some(match ended {
+                Ok(Ok(())) => "distribution ingest listener stopped".to_string(),
+                Ok(Err(e)) => format!("distribution ingest listener stopped: {e:#}"),
+                Err(join) => format!("distribution ingest listener task failed: {join}"),
+            })
+        }
     };
     if cancel.is_cancelled() {
-        return Ok(());
+        stop_politely(http, ingest, sessions).await;
+        return None;
     }
-    Err(anyhow::anyhow!(stopped))
+    ended
+}
+
+/// What a stopped subsystem waits for before it returns, for `shutdown::GRACE`
+/// at most (the bound the forwarder's own close runs in, at the same time):
+/// the HTTP listeners, which stopped accepting at the cancel, to answer what
+/// they have been asked; the QUIC ES ingest, unless it has already ended, to
+/// close its connections with `CLOSE_SHUTTING_DOWN` (`ingest::run_ingest`);
+/// and each WebRTC session to send its peer an RTCP BYE and a DTLS
+/// close_notify, so that a player, a publisher or a cascade's upstream ends its
+/// session at once rather than when ICE gives up on this one (`state.tasks`).
+///
+/// Up to v0.21.0 the relay's stop left all of it to the process's exit: the
+/// sessions ended unannounced, and the ingest's connections waited out their
+/// 25 s idle timeout.
+async fn stop_politely(
+    mut http: JoinSet<String>,
+    ingest: Option<JoinHandle<Result<()>>>,
+    sessions: &TaskTracker,
+) {
+    sessions.close();
+    let closed = async {
+        tokio::join!(
+            async { while http.join_next().await.is_some() {} },
+            async {
+                if let Some(ingest) = ingest {
+                    let _ = ingest.await;
+                }
+            },
+            sessions.wait(),
+        )
+    };
+    let grace = crate::shutdown::GRACE;
+    if tokio::time::timeout(grace, closed).await.is_err() {
+        tracing::info!("viewer distribution still closing after {grace:?}, stopping anyway");
+    }
 }
 
 /// Publish one telemetry sample onto `stats`, which `/metrics`, the health
@@ -617,6 +704,7 @@ async fn whep_offer(
         &body,
         st.public_ip(),
         st.cancel.clone(),
+        &st.tasks,
         st.events.clone(),
     )
     .await
@@ -724,6 +812,7 @@ async fn whip_ingest_offer(
         &body,
         st.public_ip(),
         st.cancel.clone(),
+        &st.tasks,
     )
     .await
     {
@@ -1071,6 +1160,92 @@ async fn dvr_hls_js() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stopped service returns once its HTTP listeners have answered, its
+    /// QUIC ingest has closed and its sessions have sent their closes — the
+    /// last of them here — and never later than `shutdown::GRACE`, whatever is
+    /// still running. Up to v0.21.0 it returned at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_what_it_closes_for_the_grace_at_most() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::time::{sleep, Instant};
+
+        let started = Instant::now();
+        let mut http = JoinSet::new();
+        http.spawn(async {
+            sleep(Duration::from_millis(100)).await;
+            String::new()
+        });
+        let ingest = tokio::spawn(async {
+            sleep(Duration::from_millis(200)).await;
+            Ok(())
+        });
+        let sessions = TaskTracker::new();
+        let closed = Arc::new(AtomicBool::new(false));
+        let session = closed.clone();
+        sessions.spawn(async move {
+            sleep(Duration::from_millis(300)).await;
+            session.store(true, Ordering::Relaxed);
+        });
+        stop_politely(http, Some(ingest), &sessions).await;
+        assert!(closed.load(Ordering::Relaxed), "it returned before a session had closed");
+        assert_eq!(started.elapsed(), Duration::from_millis(300));
+
+        let started = Instant::now();
+        let sessions = TaskTracker::new();
+        sessions.spawn(std::future::pending::<()>());
+        stop_politely(JoinSet::new(), Some(tokio::spawn(async { Ok(()) })), &sessions).await;
+        assert_eq!(started.elapsed(), crate::shutdown::GRACE);
+    }
+
+    /// A stop is a stop whatever else has ended by the time it is seen: here
+    /// the ingest and an HTTP listener had ended on the cancel before the
+    /// service looked, as one with nothing to close can on a multi-threaded
+    /// runtime, and the sessions are still closed before it returns. An
+    /// unbiased race of the three takes the stop for a listener's end two
+    /// times in three, and returned at once, leaving the relay's exiting
+    /// runtime to drop every session that had not yet sent its close.
+    #[tokio::test]
+    async fn a_stop_closes_the_sessions_whatever_ended_before_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for _ in 0..30 {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let mut http = JoinSet::new();
+            http.spawn(async { String::new() });
+            let ingest = tokio::spawn(async { Ok(()) });
+            while !ingest.is_finished() || http.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+            let sessions = TaskTracker::new();
+            let closed = Arc::new(AtomicBool::new(false));
+            let session = closed.clone();
+            sessions.spawn(async move {
+                tokio::task::yield_now().await;
+                session.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(until_stopped(&cancel, http, ingest, &sessions).await, None);
+            assert!(sessions.is_closed() && sessions.is_empty());
+            assert!(closed.load(Ordering::Relaxed), "it returned before a session had closed");
+        }
+
+        // While the service runs, a listener's end is reported, and nothing
+        // waits for the sessions.
+        let cancel = CancellationToken::new();
+        let sessions = TaskTracker::new();
+        sessions.spawn(std::future::pending::<()>());
+        let ingest = tokio::spawn(async { Err(anyhow::anyhow!("bind failed")) });
+        let ended = until_stopped(&cancel, JoinSet::new(), ingest, &sessions).await;
+        assert_eq!(ended.as_deref(), Some("no distribution HTTP listener is configured"));
+        let mut http = JoinSet::new();
+        http.spawn(std::future::pending::<String>());
+        let ingest = tokio::spawn(async { Err(anyhow::anyhow!("bind failed")) });
+        let ended = until_stopped(&cancel, http, ingest, &sessions).await;
+        assert_eq!(ended.as_deref(), Some("distribution ingest listener stopped: bind failed"));
+        assert!(!sessions.is_closed());
+    }
 
     /// The DVR page must carry the stream id through and leave no placeholder
     /// behind — a stray `__STREAM_ID__` would have the player fetch a

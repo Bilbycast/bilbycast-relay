@@ -36,7 +36,8 @@
 //! must merge the two rather than copy either over the other. Relay-only:
 //! [`SessionEnd`] and [`WebrtcSession::end`] — why a session ended, which
 //! each WHEP viewer's last log line names; a public [`WebrtcSession::close`]
-//! (only tests call it; the edge's is `cfg(test)`); a grace that only a
+//! (the relay closes a viewer whose stream closed, and every session when it
+//! stops; the edge's is `cfg(test)`); a grace that only a
 //! nomination (`Connected` / `Completed`) cancels, where the edge's is
 //! cancelled by any other ICE state; and a `poll_event` that wakes when a
 //! grace runs out and returns on any end. The edge's copy, for its part, also
