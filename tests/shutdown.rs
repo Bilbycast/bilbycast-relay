@@ -171,6 +171,7 @@ async fn sigterm_closes_every_edge_connection_and_exits_0() {
         .await
         .expect("the relay did not answer")
         .unwrap();
+    confirmed(&conn).await;
 
     let pid = relay.0.id().to_string();
     let killed = Instant::now();
@@ -190,6 +191,19 @@ async fn sigterm_closes_every_edge_connection_and_exits_0() {
     let by = killed + bilbycast_relay::shutdown::GRACE + Duration::from_millis(1500);
     let status = tokio::task::spawn_blocking(move || relay.exits_by(by)).await.unwrap();
     assert!(status.success(), "{status}");
+}
+
+/// Until the relay has finished the handshake, which it tells the client with
+/// a HANDSHAKE_DONE frame. `connect` returns once the client's half is done, a
+/// round trip earlier, and a stop in that gap closes the half-made connection
+/// at the handshake level, where an application's close code cannot go yet:
+/// the client is told `APPLICATION_ERROR`, not `CLOSE_SHUTTING_DOWN`.
+async fn confirmed(conn: &quinn::Connection) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while conn.stats().frame_rx.handshake_done == 0 {
+        assert!(Instant::now() < until, "the relay did not finish the handshake");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// A free loopback UDP port and a free loopback TCP port.
@@ -347,6 +361,7 @@ async fn sigterm_closes_every_distribution_ingest_connection_and_exits_0() {
     .await
     .expect("the ingest did not answer")
     .unwrap();
+    confirmed(&conn).await;
     let mut uni = conn.open_uni().await.unwrap();
     let hello = IngestHello { v: 1, stream: "show".into(), token: None, has_audio: false };
     uni.write_all(&encode_hello(&hello)).await.unwrap();

@@ -81,17 +81,26 @@ fn viewer_and_ingest_tokens_are_scoped_and_expiring() {
 }
 
 /// A store root that nothing else is using. `OriginStore::new` creates it, and
-/// the nanosecond stamp keeps every call's root to itself, so the adoption pass
-/// that runs at startup finds an empty directory and each test begins with the
+/// the call count keeps every call's root to itself, so the adoption pass that
+/// runs at startup finds an empty directory and each test begins with the
 /// window it wrote itself.
+///
+/// The count, not the clock alone: two tests that start together read the same
+/// nanosecond stamp on a host whose clock moves in 100 ns steps (a Hyper-V
+/// guest, which is what a CI runner is), and then shared one store. Two clip
+/// tests did, and one counted the other's clips against its feed's budget.
 fn test_origin_config(min_segments: usize, max_bytes_per_stream: u64) -> OriginConfig {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     OriginConfig {
-        root: std::env::temp_dir()
-            .join(format!("bilbycast-relay-test-origin-{}-{unique}", std::process::id())),
+        root: std::env::temp_dir().join(format!(
+            "bilbycast-relay-test-origin-{}-{unique}-{call}",
+            std::process::id()
+        )),
         retention: std::time::Duration::from_secs(3600),
         max_bytes_per_stream,
         min_segments,
