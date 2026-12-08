@@ -68,11 +68,11 @@ configured — discards events silently and counts nothing.
 | Severity | Message | Trigger | Details |
 |----------|---------|---------|---------|
 | info | Edge connected from {addr} | New QUIC connection accepted from an edge node | `{ remote_addr }` |
-| info | Edge disconnected from {addr} | Edge QUIC connection closed | `{ remote_addr }` |
-| warning | Edge connection failed: control stream error from {addr} | Failed to accept bidirectional control stream | `{ remote_addr }` |
+| info | Edge disconnected from {addr} | Edge QUIC connection closed. Not raised for the connections a stopping relay closes itself (after v0.21.0, on SIGTERM / SIGINT) | `{ remote_addr }` |
+| warning | Edge connection failed: control stream error from {addr} | Failed to accept bidirectional control stream. Not raised while the relay is stopping | `{ remote_addr }` |
 | warning | Connection rejected: per-IP cap exceeded ({n} active from {ip}) | New QUIC connection dropped at handshake — per-IP connection cap (`max_connections_per_ip`, default 64) reached. DoS mitigation | `{ error_code: "relay_dos_suspect", remote_addr, remote_ip, active_connections, cap }` |
 | warning | Protocol version mismatch (edge={v}, relay={v}) | Edge Hello message version differs from relay | `{ edge_version, relay_version }` |
-| warning | QUIC connection accept failed: {error} | QUIC/TLS handshake failure at the server level | `{ error }` |
+| warning | QUIC connection accept failed: {error} | QUIC/TLS handshake failure at the server level. Not raised for a handshake cut short by the relay stopping | `{ error }` |
 
 **Source**: `src/session.rs`, `src/server.rs`
 
@@ -87,7 +87,7 @@ configured — discards events silently and counts nothing.
 | info | Tunnel unbound by edge | Edge sent TunnelUnbind. Followed at once by `Tunnel waiting`, and once a minute, it is an edge after v0.117.0 with two relays whose peer is away: it binds its side again, and nothing is wrong | |
 | warning | Tunnel bind rejected: invalid token | HMAC-SHA256 bind token verification failed | `{ remote_addr }` |
 | warning | Tunnel bind rejected: per-connection cap exceeded | `TunnelBind` rejected — per-connection tunnel-bind cap (`max_tunnels_per_connection`, default 100) reached on this connection: it has `active_binds` sides bound, and this is another. DoS mitigation; relay replies `TunnelDown { reason: "per-connection tunnel limit exceeded" }` | `{ error_code: "relay_dos_suspect", remote_addr, active_binds, cap }` |
-| warning | Tunnel down: edge disconnected | Edge QUIC connection lost, affecting bound tunnel | |
+| warning | Tunnel down: edge disconnected | Edge QUIC connection lost, affecting bound tunnel. Not raised while the relay is stopping, as above | |
 | warning | Native-UDP register rejected: invalid token | `Register` on the native plain-UDP plane (`:4434`) failed bind-token verification | `{ remote_addr, transport: "udp" }` |
 | warning | Native-UDP register rejected: per-IP session cap exceeded | `Register` on the native plain-UDP plane dropped — per-IP session cap reached. DoS mitigation | `{ error_code: "relay_dos_suspect", remote_addr, remote_ip, transport: "udp" }` |
 | warning | Native-UDP register rejected: implausible source address | `Register` on the native plain-UDP plane arrived from an address that can never be a legitimate slot occupant. `reason: "unroutable_source"` — an address no host can own (unspecified / multicast / broadcast / port 0); `reason: "both_slots_same_address"` — the tunnel's *opposite* slot already holds exactly this address, which would make the session forward to its own source (an unbounded loop if that address routes back to the relay). Not latchable — a slot is a send target | `{ error_code: "relay_invalid_source_addr", reason, remote_addr, remote_ip, transport: "udp" }` |

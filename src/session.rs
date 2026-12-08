@@ -10,7 +10,7 @@
 //! ([`TunnelRouter::route`]).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +52,23 @@ pub struct SessionContext {
     /// Per-connection tunnel-bind cap from
     /// `RelayConfig::max_tunnels_per_connection`.
     pub max_tunnels_per_connection: u32,
+    /// The relay is stopping, and closing every connection itself
+    /// ([`crate::server::close`]).
+    pub stopping: AtomicBool,
+}
+
+impl SessionContext {
+    /// Say that the relay is stopping, before its connections are closed.
+    pub fn set_stopping(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    /// Whether the relay is stopping. A connection that ends then was closed
+    /// by the relay, with every other: there is no edge that left to report,
+    /// and no peer to tell, since that one's connection is being closed too.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
 }
 
 /// Handle a new QUIC connection from an edge node.
@@ -103,8 +120,10 @@ pub async fn handle_edge_connection(ctx: Arc<SessionContext>, connection: Connec
     let (mut send, mut recv) = match connection.accept_bi().await {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!("Failed to accept control stream from {remote}: {e}");
-            ctx.event_sender.emit_with_details(EventSeverity::Warning, category::EDGE, format!("Edge connection failed: control stream error from {}", remote), serde_json::json!({ "remote_addr": remote.to_string() }));
+            if !ctx.is_stopping() {
+                tracing::warn!("Failed to accept control stream from {remote}: {e}");
+                ctx.event_sender.emit_with_details(EventSeverity::Warning, category::EDGE, format!("Edge connection failed: control stream error from {}", remote), serde_json::json!({ "remote_addr": remote.to_string() }));
+            }
             ctx.connections_by_ip.remove(remote_ip);
             return;
         }
@@ -155,12 +174,15 @@ pub async fn handle_edge_connection(ctx: Arc<SessionContext>, connection: Connec
     }
 
     // Cleanup: remove edge and notify peers
-    tracing::info!("Connection '{connection_id}' disconnected from {remote}");
-    ctx.event_sender.emit_with_details(EventSeverity::Info, category::EDGE, format!("Edge disconnected from {}", remote), serde_json::json!({ "remote_addr": remote.to_string() }));
     ctx.edge_connections.remove(&connection_id);
     ctx.connections_by_ip.remove(remote_ip);
-
     let affected = ctx.router.remove_edge(&connection_id);
+    if ctx.is_stopping() {
+        tracing::debug!("Connection '{connection_id}' from {remote} closed: the relay is stopping");
+        return;
+    }
+    tracing::info!("Connection '{connection_id}' disconnected from {remote}");
+    ctx.event_sender.emit_with_details(EventSeverity::Info, category::EDGE, format!("Edge disconnected from {}", remote), serde_json::json!({ "remote_addr": remote.to_string() }));
     for (tunnel_id, peer_edge_id) in affected {
         let tunnel_id_str = tunnel_id.to_string();
         ctx.event_sender.emit_with_id(EventSeverity::Warning, category::TUNNEL, "Tunnel down: edge disconnected", &tunnel_id_str);

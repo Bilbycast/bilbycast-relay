@@ -25,6 +25,8 @@ pub mod portal;
 pub mod protocol;
 pub mod server;
 pub mod session;
+/// Stopping on SIGTERM and SIGINT, and how long it may take.
+pub mod shutdown;
 pub mod stats;
 /// Watches the optional subsystems so a failure in one costs that subsystem,
 /// never the forwarder (relay#15).

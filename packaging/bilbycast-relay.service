@@ -22,9 +22,10 @@ RestartSec=3
 StartLimitInterval=300
 StartLimitBurst=10
 
-# SIGTERM lets in-flight QUIC sessions close cleanly. The relay is
-# stateless — edges reconnect on their own — so the drain window is
-# kept short.
+# On SIGTERM the relay closes every edge's QUIC connection, saying it is
+# shutting down, so edges connect again at once (to a tunnel's other relay
+# first) rather than at their 25 s idle timeout, and exits within 2 s.
+# Relays up to v0.21.0 were killed by it with every connection open.
 KillSignal=SIGTERM
 TimeoutStopSec=10
 

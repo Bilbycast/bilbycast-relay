@@ -10,7 +10,7 @@ use bilbycast_relay::build_tcp_listener;
 use bilbycast_relay::config::RelayConfig;
 use bilbycast_relay::distribution_control::{DistributionControl, RuntimeDistConfig};
 use bilbycast_relay::stats::RelayStats;
-use bilbycast_relay::{api, manager, observability, server, supervise, udp_relay};
+use bilbycast_relay::{api, manager, observability, server, shutdown, supervise, udp_relay};
 #[cfg(feature = "viewer-distribution")]
 use bilbycast_relay::distribution;
 
@@ -139,6 +139,12 @@ async fn main() -> Result<()> {
 
     tracing::info!("bilbycast-relay v{}", env!("CARGO_PKG_VERSION"));
 
+    // From here SIGTERM (systemd's stop) and SIGINT run the shutdown at the end
+    // of `main` rather than kill the relay where it stands.
+    let asked_to_stop = shutdown::listen().context("cannot listen for SIGTERM / SIGINT")?;
+    // What every server below hears when the relay stops.
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+
     // Create shared state
     let relay_stats = Arc::new(RelayStats::new());
     let (mut event_sender, event_rx) = manager::event_channel();
@@ -264,7 +270,8 @@ async fn main() -> Result<()> {
         api_addrs.push(addr);
     }
 
-    let api_handle = tokio::spawn(async move {
+    let api_stop = stop_rx.clone();
+    let mut api_handle = tokio::spawn(async move {
         let mut listeners: Vec<(std::net::SocketAddr, tokio::net::TcpListener)> = Vec::new();
         for addr in &api_addrs {
             match build_tcp_listener(*addr) {
@@ -284,15 +291,20 @@ async fn main() -> Result<()> {
         let mut set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         for (addr, listener) in listeners {
             let router = api_router.clone();
+            let stopped = shutdown::stopped(api_stop.clone());
             set.spawn(async move {
-                if let Err(e) = axum::serve(listener, router).await {
+                if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(stopped).await {
                     tracing::error!("REST API on {addr}: {e}");
                 }
             });
         }
         // First listener to exit collapses the whole REST API task;
-        // dropping the JoinSet aborts the rest.
+        // dropping the JoinSet aborts the rest. When the relay stops, each
+        // answers what it has been asked first.
         let _ = set.join_next().await;
+        if *api_stop.borrow() {
+            while set.join_next().await.is_some() {}
+        }
     });
 
     // Build the shared distribution runtime-config control up front, so the
@@ -338,13 +350,16 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Start QUIC server (blocks until shutdown)
-    let quic_handle = tokio::spawn({
+    // Start QUIC server (runs until the relay stops, and closes every edge's
+    // connection before it returns)
+    let mut quic_handle = tokio::spawn({
         let config = config.clone();
         let ctx = ctx.clone();
+        let stopped = shutdown::stopped(stop_rx.clone());
         async move {
-            if let Err(e) = server::run_quic_server(&config, ctx).await {
-                tracing::error!("QUIC server error: {e:#}");
+            match server::QuicServer::bind(&config) {
+                Ok(quic) => quic.run(ctx, stopped).await,
+                Err(e) => tracing::error!("QUIC server error: {e:#}"),
             }
         }
     });
@@ -401,8 +416,8 @@ async fn main() -> Result<()> {
     // subsystems are watched above instead — their ending is recorded and
     // reported, never fatal (relay#15).
     tokio::select! {
-        _ = api_handle => tracing::info!("API server stopped"),
-        _ = quic_handle => tracing::info!("QUIC server stopped"),
+        _ = &mut api_handle => tracing::info!("API server stopped"),
+        _ = &mut quic_handle => tracing::info!("QUIC server stopped"),
         _ = async {
             if let Some(h) = manager_handle {
                 let _ = h.await;
@@ -412,9 +427,31 @@ async fn main() -> Result<()> {
         } => {
             tracing::info!("Manager client stopped");
         }
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Received Ctrl+C, shutting down");
+        signal = asked_to_stop => {
+            tracing::info!("Received {signal}, shutting down");
         }
+    }
+
+    // Stop, whatever ended the relay: every edge's QUIC connection is closed
+    // with `CLOSE_SHUTTING_DOWN`, so that the edge connects again at once —
+    // to the tunnel's other relay first, if it has one — and the REST API
+    // answers what it has been asked. Bounded by `shutdown::GRACE`, well
+    // inside the unit's `TimeoutStopSec`. The native-UDP plane needs nothing:
+    // an edge's next Register is refused while the relay is down, which
+    // brings the ones after it forward.
+    stop.send_replace(true);
+    let stopped = async {
+        if !quic_handle.is_finished() {
+            let _ = quic_handle.await;
+        }
+        if !api_handle.is_finished() {
+            let _ = api_handle.await;
+        }
+    };
+    // A second past the QUIC server's own bound, as a backstop.
+    let limit = shutdown::GRACE + std::time::Duration::from_secs(1);
+    if tokio::time::timeout(limit, stopped).await.is_err() {
+        tracing::info!("still stopping after {limit:?}, exiting anyway");
     }
 
     Ok(())

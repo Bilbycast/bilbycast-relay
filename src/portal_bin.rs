@@ -63,6 +63,11 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // From here SIGTERM (systemd's stop) and SIGINT stop the portal gracefully
+    // rather than kill it where it stands: before anything is bound, so that
+    // nothing that can reach the portal finds one that a stop still kills.
+    let asked_to_stop = bilbycast_relay::shutdown::listen()?;
+
     let addr: SocketAddr = cfg.listen_addr.parse()?;
     let listener = bilbycast_relay::build_tcp_listener(addr)?;
 
@@ -111,10 +116,11 @@ async fn main() -> anyhow::Result<()> {
     let app = portal::router(state)
         .into_make_service_with_connect_info::<SocketAddr>();
 
-    let server = axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutting down");
-    });
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(bilbycast_relay::shutdown::stopped(stop_rx))
+        .into_future();
+    tokio::pin!(server);
 
     // Neither background job returns while the portal is healthy, so either
     // one ending — a panic included — ends the process with an error, and
@@ -122,9 +128,23 @@ async fn main() -> anyhow::Result<()> {
     // without it, the portal would go on serving viewers while invitations and
     // resets quietly stopped.
     tokio::select! {
-        served = server.into_future() => served?,
+        served = &mut server => served?,
         failed = ended(mail_task, "notification mail listener") => return Err(failed),
         failed = ended(accounts_task, "account sync") => return Err(failed),
+        signal = asked_to_stop => {
+            // The requests in flight are answered, for as long as a stopping
+            // relay gives its own: a clip download longer than that is cut,
+            // as every request was up to relay v0.21.0, when SIGTERM killed
+            // the portal where it stood. What account sync was writing is
+            // written whole or not at all (a temp file renamed over the old).
+            tracing::info!("Received {signal}, shutting down");
+            stop.send_replace(true);
+            let grace = bilbycast_relay::shutdown::GRACE;
+            match tokio::time::timeout(grace, &mut server).await {
+                Ok(served) => served?,
+                Err(_) => tracing::info!("requests still open after {grace:?}, exiting anyway"),
+            }
+        }
     }
     Ok(())
 }
