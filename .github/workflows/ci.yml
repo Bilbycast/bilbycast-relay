@@ -46,8 +46,8 @@ concurrency:
 # Deliberately narrower than the release workflow's `release` job, which needs
 # `contents: write` (it pushes tags) and `id-token: write` (it mints a Fulcio
 # cert). CI needs neither, so a compromised action in this path cannot do
-# either. Neither job pushes, so neither checkout leaves the token in
-# .git/config for the build scripts, tests and npm install that run after it.
+# either. No job pushes, so no checkout leaves the token in .git/config for
+# the build scripts, tests and npm install that run after it.
 permissions:
   contents: read
 
