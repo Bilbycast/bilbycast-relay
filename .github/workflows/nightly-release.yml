@@ -362,6 +362,42 @@ jobs:
         run: |
           TAG="${{ needs.check-version.outputs.tag }}"
           VERSION="${{ needs.check-version.outputs.version }}"
+          REPO="${{ github.repository }}"
+
+          # What changed since the previous release: one line per non-merge
+          # commit, from GitHub's compare API (the checkout above is shallow).
+          # Best effort — any failure falls back to a link and never blocks
+          # the release. This release does not exist yet, so the newest
+          # published one is the previous release. The diff is linked by
+          # commit, not tag: the prune step below deletes old releases' tags,
+          # and a compare URL naming one then 404s. The API returns at most
+          # the newest 250 commits, so a longer range says how many it left
+          # out rather than looking complete. The same as bilbycast-edge's
+          # release.
+          PREV_TAG="$(gh release list --repo "${REPO}" --exclude-drafts --exclude-pre-releases \
+            --limit 1 --json tagName --jq '.[0].tagName // empty' || true)"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ -n "${PREV_TAG}" ] && [ "${PREV_TAG}" != "${TAG}" ] \
+              && gh api "repos/${REPO}/compare/${PREV_TAG}...${HEAD_SHA}" > compare.json \
+              && BASE_SHA="$(jq -er '.base_commit.sha' compare.json)" \
+              && jq -r '(.total_commits - (.commits | length)) as $n
+                  | (if $n > 0 then "- …and \($n) earlier commits, in the full diff below" else empty end),
+                    (.commits[] | select((.parents | length) == 1)
+                     | "- \(.commit.message | split("\n")[0]) (\(.sha[0:7]))")' \
+                  compare.json > changes.md; then
+            printf '\nFull diff: [%s...%s](https://github.com/%s/compare/%s...%s)\n' \
+              "${PREV_TAG}" "${TAG}" "${REPO}" "${BASE_SHA}" "${HEAD_SHA}" >> changes.md
+          else
+            printf 'See https://github.com/%s/commits/%s\n' "${REPO}" "${TAG}" > changes.md
+          fi
+
+          # The text lives in .github/release-notes/relay.md as plain Markdown
+          # and is substituted as data; see render.sh for why it is not inline
+          # here. Rendered before the tag is made, so that on a manual run a
+          # template it cannot render stops the job before it tags anything.
+          bash .github/release-notes/render.sh "${VERSION}" changes.md > notes.md
+          echo "── release notes ──"
+          cat notes.md
 
           # Skip tag creation when the workflow was triggered by a tag
           # push (the tag already exists in that case).
@@ -372,64 +408,7 @@ jobs:
 
           gh release create "${TAG}" \
             --title "bilbycast-relay v${VERSION}" \
-            --notes "Release of bilbycast-relay version ${VERSION}.
-
-          ## Binaries (static musl — no runtime dependencies)
-
-          Two formats per architecture:
-
-          ### Bare binary (the canonical manual-install URL)
-          - \`bilbycast-relay-x86_64-linux\` — Linux x86_64 (amd64)
-          - \`bilbycast-relay-aarch64-linux\` — Linux ARM64 (aarch64)
-
-          \`\`\`
-          curl -fsSL -o bilbycast-relay \\\\
-              \"https://github.com/Bilbycast/bilbycast-relay/releases/latest/download/bilbycast-relay-\$(uname -m)-linux\"
-          chmod +x bilbycast-relay
-          ./bilbycast-relay
-          \`\`\`
-
-          ### Tarball (covered by the signed manifest)
-          - \`bilbycast-relay-x86_64-linux.tar.gz\` — binary + LICENSE + README + sha256
-          - \`bilbycast-relay-aarch64-linux.tar.gz\`
-
-          ### Viewer-distribution variant (WHEP SFU + LL-HLS origin)
-          Adds the optional \`viewer-distribution\` capability (reach browser
-          viewers natively — see \`docs/distribution.md\`). str0m + statically
-          vendored OpenSSL; still a single static binary. The capability is
-          **runtime opt-in** via the config \`distribution\` block, so this
-          binary behaves as a pure forwarder unless configured.
-          - \`bilbycast-relay-x86_64-linux-distribution\` (+ \`.tar.gz\`)
-          - \`bilbycast-relay-aarch64-linux-distribution\` (+ \`.tar.gz\`)
-
-          ## Verify checksums
-          \`\`\`
-          sha256sum -c bilbycast-relay-x86_64-linux.sha256
-          sha256sum -c bilbycast-relay-aarch64-linux.sha256
-          \`\`\`
-
-          ## Upgrading an existing install
-
-          Run the bundled upgrade script on the relay host. It downloads the latest signed \`manifest.json\` + \`manifest.sig.bundle\`, verifies the Sigstore signature against this workflow's identity, pulls the matching arch-specific tarball, verifies SHA-256, atomically swaps the binary with a \`.previous\` backup, restarts the systemd unit, polls \`/health\`, and **auto-rolls back** to the previous binary on a failed health probe.
-
-          \`\`\`
-          curl -fsSL https://github.com/Bilbycast/bilbycast-relay/releases/latest/download/upgrade-relay.sh \\\\
-              | sudo bash
-          \`\`\`
-
-          The relay is stateless — a restart drops connected edges, which all reconnect automatically. For zero-disruption upgrades, run multiple relay instances behind a load balancer and roll through them one at a time. Pass \`--help\` for every flag — including \`--target-version\`, \`--dry-run\`, \`--no-rollback\`, and \`--no-verify-cosign\` (for air-gapped boxes that can't install cosign).
-
-          ## Verify Sigstore signature (optional)
-
-          Every release ships \`manifest.json\` + \`manifest.sig.bundle\`. Operators who want stronger supply-chain guarantees than \`sha256sum\` alone can verify the signed manifest:
-          \`\`\`
-          cosign verify-blob \\\\
-              --bundle manifest.sig.bundle \\\\
-              --certificate-identity-regexp 'https://github.com/Bilbycast/bilbycast-relay/.github/workflows/nightly-release.yml@refs/tags/v.*' \\\\
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com \\\\
-              manifest.json
-          \`\`\`
-          The manifest then carries the SHA-256 of each tarball — operators can cross-check against the bare-binary downloads as well." \
+            --notes-file notes.md \
             artifacts/bilbycast-relay-x86_64-linux \
             artifacts/bilbycast-relay-x86_64-linux.sha256 \
             artifacts/bilbycast-relay-x86_64-linux.tar.gz \

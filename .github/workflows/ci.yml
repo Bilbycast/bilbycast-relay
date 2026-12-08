@@ -46,8 +46,8 @@ concurrency:
 # Deliberately narrower than the release workflow's `release` job, which needs
 # `contents: write` (it pushes tags) and `id-token: write` (it mints a Fulcio
 # cert). CI needs neither, so a compromised action in this path cannot do
-# either. Neither job pushes, so neither checkout leaves the token in
-# .git/config for the build scripts, tests and npm install that run after it.
+# either. No job pushes, so no checkout leaves the token in .git/config for
+# the build scripts, tests and npm install that run after it.
 permissions:
   contents: read
 
@@ -256,3 +256,28 @@ jobs:
         run: |
           npm i --no-save --no-audit --no-fund jsdom@30
           PORTAL_PAGE_REQUIRE_JSDOM=1 node --test tests/portal_page.test.cjs
+
+  # ---------------------------------------------------------------
+  # The release notes.
+  #
+  # The Release workflow renders .github/release-notes/relay.md only after
+  # the four builds have run and the manifest is signed, on a tag that a
+  # release-all.sh run has already pushed, so a template it cannot render is
+  # found at the point where fixing it costs a version number. render.sh
+  # refuses a missing, duplicated or misspelt placeholder and any other brace;
+  # run it here so that refusal lands on the PR instead. The same job as
+  # bilbycast-edge's and bilbycast-manager's.
+  # ---------------------------------------------------------------
+  release-notes:
+    name: Release notes
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Render the release notes
+        run: |
+          echo "- example change (0000000)" > changes.md
+          bash .github/release-notes/render.sh 0.0.0 changes.md > /dev/null
