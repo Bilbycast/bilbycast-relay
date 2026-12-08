@@ -358,8 +358,11 @@ required-features = ["viewer-distribution"]
 name = "portal"
 required-features = ["portal"]
 
-# `statvfs`, for the origin's free-space floor (see `origin::free_bytes`).
-# Already in the tree via tokio; declared because the guard calls it directly.
-# Unix-only, which the origin already is — it writes a POSIX directory tree.
+# `statvfs`, for the origin's free-space floor (see `origin::free_bytes`), and
+# `fallocate`, which sets room aside before the config file is rewritten in
+# place (`manager::config_file::reserve`, Linux and Android only; elsewhere it
+# writes zeros instead). Already in the tree via tokio; declared because both
+# call it directly. Unix-only, which the origin already is — it writes a POSIX
+# directory tree.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

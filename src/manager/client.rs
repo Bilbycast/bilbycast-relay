@@ -1607,6 +1607,10 @@ fn configure_distribution(
 /// Falling back to the in-memory config when the file cannot be read keeps the
 /// old behaviour for the case it was written for — a file that is missing or
 /// unparseable — rather than refusing to persist at all.
+///
+/// The write itself ([`super::config_file::write`]) leaves the file as it was
+/// when it fails: a full disk or a quota used to leave a fragment, and the next
+/// start refused it (relay#20).
 fn update_config_file(
     config_path: &PathBuf,
     fallback: &RelayConfig,
@@ -1630,7 +1634,8 @@ fn update_config_file(
     };
     edit(&mut config);
     let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    std::fs::write(config_path, &json).map_err(|e| e.to_string())
+    super::config_file::write(config_path, json.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", config_path.display()))
 }
 
 /// Persist the current runtime distribution config into the relay's config.json
@@ -2394,6 +2399,94 @@ mod persistence_tests {
             after.manager.as_ref().unwrap().node_secret.as_deref(),
             Some("the-secret")
         );
+    }
+
+    /// A save that runs out of room part-way leaves the file as it was, both
+    /// where the directory takes new files and where it does not (the
+    /// packaged `/etc/bilbycast`, root's, holding the relay's `relay.json`).
+    /// Up to relay#20 the file was truncated first and left holding the part
+    /// that fitted, which the next start refused to parse.
+    ///
+    /// The room runs out at a file-size limit, set on a child process running
+    /// this test, since a limit is the whole process's: past it the kernel
+    /// refuses a write, as it refuses one onto a full disk or past a quota.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_that_runs_out_of_room_leaves_the_file_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "BILBYCAST_RELAY_TEST_SAVE_PAST_THE_SIZE_LIMIT";
+        const LIMIT: u64 = 4096;
+        let startup = registered_config();
+        let identity = startup.manager.clone().unwrap();
+        let secret = "s".repeat(4 * LIMIT as usize);
+
+        if let Some(dirs) = std::env::var_os(CHILD) {
+            for dir in std::env::split_paths(&dirs) {
+                let path = dir.join("relay.json");
+                let err = persist_node_secret(&startup, &path, &identity, &secret)
+                    .expect_err("a file four times the limit was saved");
+                println!("refused: {err}");
+            }
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (open, closed) = (root.path().join("open"), root.path().join("closed"));
+        let before = serde_json::to_string_pretty(&startup).unwrap();
+        for dir in [&open, &closed] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("relay.json"), &before).unwrap();
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = crate::manager::config_file::tests::Restore(closed.clone());
+        if std::fs::File::create(closed.join("probe")).is_ok() {
+            eprintln!("note: running as root, so the read-only directory takes new files too");
+        }
+
+        let test = format!(
+            "{}::a_save_that_runs_out_of_room_leaves_the_file_as_it_was",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, std::env::join_paths([&open, &closed]).unwrap());
+        // SAFETY: only async-signal-safe system calls between fork and exec.
+        unsafe {
+            child.pre_exec(|| {
+                let limit = libc::rlimit { rlim_cur: LIMIT as libc::rlim_t, rlim_max: LIMIT as libc::rlim_t };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Past the limit the kernel also sends SIGXFSZ, which ends the
+                // process; a full disk or a quota answers with the error alone.
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.matches("refused: ").count() == 2,
+            "the child did not run the saves as expected:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        for dir in [&open, &closed] {
+            let after = std::fs::read_to_string(dir.join("relay.json")).unwrap();
+            assert!(
+                after == before,
+                "{}: the failed save left {} bytes, which {}",
+                dir.display(),
+                after.len(),
+                match serde_json::from_str::<RelayConfig>(&after) {
+                    Ok(_) => "parse but are not the file it had".to_string(),
+                    Err(e) => format!("the next start refuses: {e}"),
+                }
+            );
+            assert!(!dir.join(".relay.json.tmp").exists(), "{}: the temporary file was left", dir.display());
+        }
     }
 
     /// No config file (CLI-only relay) must not create one.
