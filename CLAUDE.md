@@ -746,6 +746,26 @@ the repo; `.gitignore` keeps out the `node_modules/`) and sets
 suite's skip-without-jsdom into a failure; locally both still skip without
 jsdom.
 
+A fourth job, **`release-notes`**, renders the release notes (below) with a
+dummy version and change list, so a template the Release workflow could not
+render fails the PR rather than the release, after the tag is pushed.
+
+**Release notes** live in `.github/release-notes/relay.md`, as in
+bilbycast-edge and bilbycast-manager. The Release workflow
+(`nightly-release.yml`) fills it with `render.sh <version> <changes-file>` and
+publishes the result with `--notes-file`: `{{VERSION}}` (at least once) and
+`{{CHANGES}}` (exactly once, the non-merge commits since the previous release,
+from GitHub's compare API) are its only placeholders, and `render.sh` refuses a
+missing, duplicated or misspelt one and any other brace, so the file holds no
+braces of its own (write `<path>`, not `{path}`). What a release changes for
+an operator goes in its top section, `## Upgrading from v<last release> or
+earlier`, before the release is tagged; each such section is kept for as long
+as an upgrade from that release is supported. Run
+`bash .github/release-notes/render.sh 0.0.0 <file>` to see what a release will
+say. Up to v0.21.0 the notes were fixed text inside the workflow, so no relay
+release said what had changed, and its multi-line commands reached readers with
+a literal `\\` at each line end.
+
 The accepted-lint set lives in `[lints.clippy]` in `Cargo.toml`, one documented
 reason per entry, so CI runs `-D warnings` with no inline `-A` flags to drift out
 of sync with the manifest.
