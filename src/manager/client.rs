@@ -1987,8 +1987,20 @@ where
             // A write that fails or stalls ends the session, but only after
             // the bookkeeping below: the answer's outcome is held, not
             // propagated, until the secret it decides has been adopted.
+            //
+            // A relay that has begun to stop refuses a rotation before it
+            // saves anything. The link stays up through the stop, but the
+            // process may exit with the answer unsent, and then the previous
+            // secret is never put back: the file would hold a secret the
+            // manager may not have stored, and the next start be refused.
             if action_type == "rotate_secret" {
-                let result = rotated_secret(action).and_then(|new_secret| {
+                let new_secret = if ctx.is_stopping() {
+                    tracing::info!("Manager command: rotate_secret refused — the relay is stopping");
+                    Err("The relay is stopping, so it keeps its current secret".to_string())
+                } else {
+                    rotated_secret(action)
+                };
+                let result = new_secret.and_then(|new_secret| {
                     tracing::info!("Manager command: rotate_secret — updating node authentication secret");
                     // Through the shared helper: rotating must not revert the
                     // distribution config the manager pushed since startup.
@@ -3700,6 +3712,35 @@ mod rotation_tests {
         assert_eq!(ack["success"], false, "{ack}");
         let error = ack["error"].as_str().unwrap();
         assert!(error.contains("could not save the new secret"), "{error}");
+
+        let (_, shown) = relay
+            .session(&mut creds, |mut ws| async move { authenticate(&mut ws, auth_ok()).await })
+            .await;
+        assert_eq!(shown["node_secret"], OLD);
+        assert!(creds.fallback_secrets.is_empty(), "a refused secret is not a candidate");
+    }
+
+    /// A relay that has begun to stop refuses a rotation and writes nothing.
+    /// Its link stays up through the stop, but the process may exit before
+    /// the answer leaves, and the previous secret would then never be put
+    /// back in the file.
+    #[tokio::test]
+    async fn a_relay_that_is_stopping_refuses_a_rotation() {
+        let mut relay = Relay::new(manager_config(Some(OLD), None));
+        let mut creds = relay.credentials();
+        let before = std::fs::read(&relay.config_path).unwrap();
+        relay.ctx.set_stopping();
+
+        let (_, ack) = relay
+            .session(&mut creds, |mut ws| async move {
+                authenticate(&mut ws, auth_ok()).await;
+                rotate(&mut ws, NEW).await
+            })
+            .await;
+        assert_eq!(ack["success"], false, "{ack}");
+        let error = ack["error"].as_str().unwrap();
+        assert!(error.contains("stopping"), "{error}");
+        assert_eq!(std::fs::read(&relay.config_path).unwrap(), before, "the file was written");
 
         let (_, shown) = relay
             .session(&mut creds, |mut ws| async move { authenticate(&mut ws, auth_ok()).await })

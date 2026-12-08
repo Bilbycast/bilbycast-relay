@@ -43,7 +43,7 @@ The relay carries three logically distinct path types, all forwarded the same op
 +===========================================================================+
 |                          bilbycast-relay process                          |
 |                                                                           |
-|  tokio::select! { quic_server, rest_api, manager, SIGTERM/SIGINT }       |
+|  tokio::select! { quic_server, rest_api, manager, SIGTERM/SIGINT }        |
 |    — any ends it, after every edge is closed (§ Stopping, at most 2 s)    |
 |  watched, never fatal: udp_relay(:4434), distribution(:4485 + :4486)      |
 |                                                                           |
@@ -422,7 +422,11 @@ or an origin file operation. Whatever else ends the relay
 (the QUIC server, the REST API or the manager link) goes through the same
 close. The sessions it closes raise nothing — no `Edge disconnected`, no
 `Tunnel down: edge disconnected`, no `peer disconnected` to a peer whose own
-connection is closing too (`SessionContext::stopping`).
+connection is closing too (`SessionContext::stopping`). The manager link is not
+closed and goes on until the process exits, but from the moment the stop begins
+it refuses `rotate_secret` (`success: false`, so the manager keeps the old
+secret) and writes nothing: the process may exit before a rotation's answer
+leaves, and the previous secret would then never be put back in the file.
 
 Up to v0.21.0 the relay listened for SIGINT alone, so SIGTERM killed it with
 every connection open. A relay draws new stateless-reset and connection-ID
@@ -447,13 +451,23 @@ it does one tunnel at a time, waiting for each ack, once the relay's link to it
 is up — and the relay's QUIC listener is up before that link has even dialled.
 An edge that binds first is answered `TunnelDown { reason: "bind authentication
 failed" }`, and the relay raises a Warning `Tunnel bind rejected: invalid token`
-for each such bind. An edge after v0.118.0 raises a Warning (`Tunnel bind
-refused by a relay that has just restarted`) once and binds again every second
-until its token is back; an older one raises a Critical `Tunnel bind rejected by
-relay` and tries again after its doubling wait (1, 2, 4 s and on). Either way
-the tunnel is up within seconds of its token. Up to v0.21.0 the edges' 25 s idle
-timeout hid the window on a quick restart: they were rarely back before the
-tokens.
+for each such bind. The relay keeps nothing of a refused bind, so the token,
+when it comes, reaches only an edge that binds again, and what an edge does
+depends on its release:
+
+| Edge | On the refusal |
+|---|---|
+| after v0.118.0 | a Warning (`Tunnel bind refused by a relay that has just restarted`) once, and a bind every second for the 15 s after the close: up within a second of its token |
+| v0.118.0 | a Critical `Tunnel bind rejected by relay`, and at once the tunnel's other relay; with one relay, this one again after its doubling wait (1, 2, 4 s and on, to 60 s) |
+| up to v0.117.0 | nothing: it does not read the refusal (§ What an Edge Is Told), raises no event and tries no other relay. The tunnel stays `connecting` on this relay until that connection ends — an edge restart, the manager's `disconnect_edge`, or this relay's next stop |
+
+Up to v0.21.0 the edges' 25 s idle timeout hid the window on a quick restart:
+they were rarely back before the tokens. **So upgrade every edge that carries
+QUIC relay tunnels past v0.117.0 before restarting a relay on this release with
+`require_bind_auth: true`**, which is the order managers, then edges, then
+relays. The restart that upgrades the relay is no more exposed than before,
+because the binary it stops is the older one, which closes nothing; every
+restart after it is.
 
 The native plain-UDP plane needs nothing: it holds no connection to close. An
 edge's next `Register` to a stopped relay is refused (ICMP port unreachable),
@@ -472,7 +486,8 @@ v0.21.0 SIGTERM killed it mid-request).
 
 Pinned by `server::shutdown_tests`, `shutdown::tests`, `shutdown::run_tests`,
 `tests/shutdown.rs` (the relay binary, sent SIGTERM, exits within `GRACE` and
-1.5 s) and `sigterm_stops_the_portal_cleanly` in `tests/portal.rs`.
+1.5 s), `sigterm_stops_the_portal_cleanly` in `tests/portal.rs` and
+`manager::client::rotation_tests::a_relay_that_is_stopping_refuses_a_rotation`.
 
 ## The Per-Connection Cap
 

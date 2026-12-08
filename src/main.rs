@@ -444,7 +444,11 @@ async fn relay() -> Result<()> {
     // `shutdown::GRACE`, well inside the unit's `TimeoutStopSec`, and the
     // runtime after it by `shutdown::RUNTIME_GRACE`. The native-UDP plane
     // needs nothing: an edge's next Register is refused while the relay is
-    // down, which brings the ones after it forward.
+    // down, which brings the ones after it forward. The manager link is not
+    // stopped, but from here it refuses `rotate_secret`: the process may exit
+    // before a rotation's answer leaves. Said here, and not only by the QUIC
+    // server as it closes, so that holds whatever ended the relay.
+    ctx.set_stopping();
     stop.send_replace(true);
     let stopped = async {
         if !quic_handle.is_finished() {
