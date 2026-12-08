@@ -18,11 +18,15 @@
 //! that: `/etc/bilbycast` belongs to root, and only `relay.json` in it to the
 //! relay's user. There the file is rewritten in place, but only once the room
 //! the new contents need has been set aside, so running out of space, quota or
-//! the file-size limit fails before a byte of the file changes. What that
-//! cannot cover is an I/O error or the machine stopping while the bytes
-//! themselves are being overwritten, nor, on a copy-on-write filesystem (btrfs,
-//! ZFS), running out of space for the overwrite itself, which needs fresh
-//! blocks that the reservation does not set aside.
+//! the file-size limit fails before a byte of the file changes. So is a file
+//! the kernel will not rename a new one over although its directory takes the
+//! temporary file: `relay.json` bind-mounted on its own into a container
+//! (`EBUSY`), or owned by another user in a sticky directory (`EPERM`) — both
+//! layouts a plain write served. What the overwrite cannot cover is an I/O
+//! error or the machine stopping while the bytes themselves are being
+//! overwritten, nor, on a copy-on-write filesystem (btrfs, ZFS), running out of
+//! space for the overwrite itself, which needs fresh blocks that the
+//! reservation does not set aside.
 
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -39,17 +43,26 @@ use std::path::{Path, PathBuf};
 /// that takes new files. A symlink is followed, and the file it names
 /// replaced.
 pub(super) fn write(path: &Path, body: &[u8]) -> io::Result<()> {
+    write_renaming_with(path, body, |tmp, path| std::fs::rename(tmp, path))
+}
+
+/// [`write`], with `rename` putting the temporary file in the file's place.
+fn write_renaming_with(
+    path: &Path,
+    body: &[u8],
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let existing = match OpenOptions::new().write(true).open(&path) {
         Ok(file) => Some(file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    let mode = existing.as_ref().map(|file| file.metadata().map(|m| m.permissions())).transpose()?;
     let tmp = temp_path(&path)?;
     match (create_temp(&tmp), existing) {
         (Ok(tmp_file), existing) => {
-            let mode = existing.map(|file| file.metadata().map(|m| m.permissions())).transpose()?;
-            replace_with(tmp_file, &tmp, &path, body, mode)
+            replace_with(tmp_file, &tmp, &path, body, mode, existing.as_ref(), rename)
         }
         // The directory takes no new file — the packaged layout — so this is
         // the only way to keep the file current.
@@ -83,23 +96,41 @@ fn create_temp(tmp: &Path) -> io::Result<File> {
     options.open(tmp)
 }
 
-/// Write `body` to `tmp_file`, flush it and rename it over `path`. On any
-/// failure the temporary file goes and `path` is as it was.
+/// Write `body` to `tmp_file`, flush it and `rename` it over `path`. A
+/// failure before the rename removes the temporary file and leaves `path` as
+/// it was. A rename the kernel refuses — `path` is a mount point of its own
+/// (`EBUSY`), or another user's file in a sticky directory (`EPERM`) — then
+/// rewrites `existing`, open for write, in place, as where the directory takes
+/// no new file; with no file there to fall back on, the refused rename fails
+/// the save.
 fn replace_with(
     mut tmp_file: File,
     tmp: &Path,
     path: &Path,
     body: &[u8],
     mode: Option<Permissions>,
+    existing: Option<&File>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let written = tmp_file
         .write_all(body)
         .and_then(|()| mode.map_or(Ok(()), |mode| tmp_file.set_permissions(mode)))
         .and_then(|()| tmp_file.sync_all());
     drop(tmp_file);
-    if let Err(e) = written.and_then(|()| std::fs::rename(tmp, path)) {
+    if let Err(e) = written {
         let _ = std::fs::remove_file(tmp);
         return Err(e);
+    }
+    if let Err(refused) = rename(tmp, path) {
+        // Gone first, so the room it holds is free for the reservation.
+        let _ = std::fs::remove_file(tmp);
+        let Some(file) = existing else { return Err(refused) };
+        return write_in_place(file, body, reserve).map_err(|e| {
+            let why = format!(
+                "renaming over it was refused ({refused}), and rewriting it in place failed: {e}"
+            );
+            io::Error::new(e.kind(), why)
+        });
     }
     // The rename is on disk only once the directory is. It has happened
     // either way, so a directory that cannot be flushed is not a failure.
@@ -146,8 +177,9 @@ fn reserve(file: &File, len: u64) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if len > 0 {
         use std::os::fd::AsRawFd;
-        let off = libc::off_t::try_from(len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the file would be too long"))?;
+        let off = libc::off_t::try_from(len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "the file would be too long")
+        })?;
         loop {
             // SAFETY: a plain system call on a descriptor `file` keeps open
             // for the length of it; it reads no memory of ours.
@@ -246,6 +278,62 @@ pub(super) mod tests {
             assert_eq!(meta.ino(), inode, "the file was replaced, not rewritten");
             assert_eq!(meta.mode() & 0o777, 0o640);
         }
+    }
+
+    /// The kernel refuses the rename although the directory took the
+    /// temporary file: `relay.json` bind-mounted on its own into a container
+    /// (`EBUSY`), or another user's file in a sticky directory (`EPERM`). A
+    /// plain write served both, so the file is rewritten in place instead, and
+    /// stays the same file with the same mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_the_kernel_refuses_rewrites_the_file_in_place() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for errno in [libc::EBUSY, libc::EPERM] {
+            let dir = tempfile::tempdir().unwrap();
+            // As `write` names them, a temporary directory's links resolved.
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let path = root.join("relay.json");
+            let tmp = root.join(".relay.json.tmp");
+            std::fs::write(&path, OLD).unwrap();
+            std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+            let inode = std::fs::metadata(&path).unwrap().ino();
+            let body = new_body(4096);
+            let mut asked = false;
+
+            write_renaming_with(&path, &body, |from, to| {
+                asked = true;
+                assert_eq!((from, to), (tmp.as_path(), path.as_path()));
+                assert_eq!(std::fs::read(from).unwrap(), body, "the temporary file is not whole");
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_or_else(|e| panic!("errno {errno}: the save failed: {e}"));
+
+            assert!(asked, "errno {errno}: the temporary file was never offered to rename");
+            assert_eq!(std::fs::read(&path).unwrap(), body, "errno {errno}");
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!(meta.ino(), inode, "errno {errno}: the file was replaced, not rewritten");
+            assert_eq!(meta.mode() & 0o777, 0o640, "errno {errno}");
+            assert!(!tmp.exists(), "errno {errno}: the temporary file was left");
+        }
+    }
+
+    /// With no file to rewrite in place, a refused rename fails the save, and
+    /// leaves nothing behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_rename_with_no_file_to_fall_back_on_fails_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.json");
+
+        let err = write_renaming_with(&path, OLD, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EBUSY))
+        })
+        .unwrap_err();
+
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+        assert!(!path.exists(), "the save made a file");
+        assert!(!dir.path().join(".relay.json.tmp").exists(), "the temporary file was left");
     }
 
     /// A reservation that fails, having lengthened the file first as a

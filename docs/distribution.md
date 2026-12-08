@@ -2213,9 +2213,9 @@ relay applies them to a live runtime cell **and persists them to `config.json`**
 so they survive a restart; the manager also re-pushes on reconnect. The save
 writes the manager identity the relay authenticates with now beside them, and
 a save that fails leaves the file as it was (short of an I/O error or a power
-loss while a packaged install's file is overwritten in place), so a failed
-write is logged and retried at the next push rather than leaving a file the
-next start refuses (relay#20; how the file is written is under `Credential
+loss while the file is overwritten in place, as a packaged install's is), so a
+failed write is logged and retried at the next push rather than leaving a file
+the next start refuses (relay#20; how the file is written is under `Credential
 persistence failed` in [`events-and-alarms.md`](events-and-alarms.md)). Up to v0.21.0 a push over a
 file the relay could not re-read wrote back the startup config's registration
 token, or a secret from before a rotation, which the next restart presented
