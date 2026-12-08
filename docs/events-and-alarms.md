@@ -165,7 +165,7 @@ In addition to events sent by the relay, the manager itself generates these even
 | Severity | Category | Message | Trigger |
 |----------|----------|---------|---------|
 | info | connection | Node connected to manager | Relay successfully authenticates |
-| warning | compatibility | Node WS protocol version is older / newer than the one this manager speaks with relay nodes | The relay's auth `protocol_version` differs from the manager relay driver's (`1`, what every relay release sends). Managers v0.52.2 to v0.93.0 held relays to their own `WS_PROTOCOL_VERSION` (3, then 4) and raised this at every relay login |
+| warning | compatibility | Node WS protocol version is older / newer than the one this manager speaks with relay nodes | The relay's auth `protocol_version` differs from the manager relay driver's (`1`, what every relay release sends). Managers v0.52.2 to v0.93.0 held relays to their own `WS_PROTOCOL_VERSION` (3, then 4) and raised "Node WebSocket protocol version (1) differs from manager (4). Consider upgrading." (`(3)` before v0.73.0) at every relay login; a later manager acknowledges those rows at its start |
 | critical | connection | Node disconnected from manager | Relay WebSocket closes |
 
 These are generated server-side in `bilbycast-manager/crates/manager-server/src/ws/node_hub.rs`.
