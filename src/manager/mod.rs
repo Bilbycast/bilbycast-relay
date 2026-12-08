@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 pub mod client;
+mod config_file;
 pub mod events;
 
 pub use events::{event_channel};
