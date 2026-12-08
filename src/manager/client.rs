@@ -1071,6 +1071,14 @@ where
 // ───────────────────────────────────────────────────────
 
 /// WebSocket protocol version. Sent in auth payload so the manager can detect mismatches.
+///
+/// The relay's own count, not the manager's `WS_PROTOCOL_VERSION`: the
+/// manager's steps 2–4 added edge surfaces (the VAAPI resource-budget block,
+/// interface binding, the binary media-upload frame), none of which a relay
+/// carries. The manager holds a relay to its relay driver's
+/// `ws_protocol_version` (`crates/device-relay`), which is `1`; bump the two
+/// together when the relay adds to its protocol, or every relay login raises
+/// a Warning `compatibility` event.
 const WS_PROTOCOL_VERSION: u32 = 1;
 
 fn build_auth_message(config: &ManagerConfig) -> serde_json::Value {
@@ -2704,6 +2712,21 @@ mod manager_contract_tests {
         let mut rx = control.subscribe_origin();
         let update = rx.borrow_and_update().clone();
         assert_eq!(update.per_stream, Some(Vec::new()));
+    }
+
+    /// The manager holds a relay's `auth` to its relay driver's
+    /// `ws_protocol_version`, `1`, and raises a Warning `compatibility`
+    /// event at every login of a relay that sends another number. A relay
+    /// that adds to its protocol bumps the two together.
+    #[test]
+    fn auth_sends_the_protocol_version_the_managers_relay_driver_speaks() {
+        for config in [
+            super::rotation_tests::manager_config(Some("secret"), None),
+            super::rotation_tests::manager_config(None, Some("registration-token")),
+        ] {
+            let auth = build_auth_message(&config);
+            assert_eq!(auth["payload"]["protocol_version"], 1, "{auth}");
+        }
     }
 }
 
