@@ -7,11 +7,13 @@
 //! A relay keeps bind tokens in memory only, so one that starts with
 //! `require_bind_auth` refuses every QUIC tunnel until the manager has sent its
 //! `authorize_tunnel` again, which it does once the relay's link to it is up.
-//! Its edges are back sooner: a stopping relay closes their connections, and
-//! its QUIC listener is up before that link has dialled. A refused edge up to
-//! v0.117.0 does not read the refusal and stays `connecting` until its
-//! connection ends, one at v0.118.0 raises a Critical, and one after it waits a
-//! second and binds again (`docs/ARCHITECTURE.md` § Stopping).
+//! Its edges are back sooner: a stopping relay closes their connections, a
+//! killed one restarted with its node secret resets them (`server::EndpointKeys`),
+//! and its QUIC listener is up before that link has dialled. A refused edge up
+//! to v0.117.0 does not read the refusal and stays `connecting` until its
+//! connection ends, one at v0.118.0 raises a Critical, and one after it, within
+//! 15 s of a stop's close, waits a second and binds again
+//! (`docs/ARCHITECTURE.md` § Stopping, § A Relay That Did Not Stop).
 //!
 //! So for a while after the start ([`BindHolds::open`]) a bind of a tunnel that
 //! the relay holds no tokens for at all is held instead: it is answered when

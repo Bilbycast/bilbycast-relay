@@ -133,10 +133,10 @@ pub async fn close(endpoints: &[quinn::Endpoint], code: u32, reason: &[u8], with
 /// answer anybody who sent it a live connection's ID — copied off the wire —
 /// with the token that ends that connection (RFC 9000 §10.3.2, §21.11). So the
 /// IPv4 and IPv6 listeners on `:4433` and the distribution ingest on `:4486`
-/// each answer only for themselves, as they did with random keys. A relay with no node secret (never registered, or run without a
-/// manager) keeps random keys. A rotated secret, or a listener moved to another
-/// address, changes the keys at the next start, so that one restart goes
-/// without the reset.
+/// each answer only for themselves, as they did with random keys. A relay with
+/// no node secret (never registered, or run without a manager) keeps random
+/// keys. A rotated secret, or a listener moved to another address, changes the
+/// keys at the next start, so that one restart goes without the reset.
 #[derive(Clone)]
 pub struct EndpointKeys {
     /// HKDF-SHA256 extract of the node secret, or `None` without one.
@@ -513,7 +513,7 @@ mod shutdown_tests {
 }
 
 #[cfg(test)]
-mod reset_tests {
+pub(crate) mod reset_tests {
     use super::*;
     use crate::config::ManagerConfig;
     use crate::protocol::{write_message, EdgeMessage};
@@ -526,7 +526,11 @@ mod reset_tests {
     /// A relay bound to `addr`, whose node secret is `node_secret`, with the
     /// certificate in `dir`: the same certificate for every relay given the
     /// same `dir`, as a packaged relay's is across restarts.
-    fn config(dir: &std::path::Path, addr: SocketAddr, node_secret: Option<&str>) -> RelayConfig {
+    pub(crate) fn config(
+        dir: &std::path::Path,
+        addr: SocketAddr,
+        node_secret: Option<&str>,
+    ) -> RelayConfig {
         let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
         if !cert_path.exists() {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -551,7 +555,7 @@ mod reset_tests {
         }
     }
 
-    fn certificate(dir: &std::path::Path) -> CertificateDer<'static> {
+    pub(crate) fn certificate(dir: &std::path::Path) -> CertificateDer<'static> {
         let pem = std::fs::read(dir.join("cert.pem")).unwrap();
         rustls_pemfile::certs(&mut &pem[..]).next().unwrap().unwrap()
     }

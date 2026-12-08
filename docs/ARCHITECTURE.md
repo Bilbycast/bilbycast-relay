@@ -463,7 +463,7 @@ binds are held no more: 30 s after the relay authenticated with the manager, or
 60 s after its start while it has not, and `bind_hold::HOLD` (12 s) after the
 bind at least. Every edge release waits for the answer to its first bind on a
 connection without a limit, so a held bind needs nothing of the edge, and its
-tunnel is up within a round trip of the authorization, with no event. When the
+tunnel is up within a round trip of the authorization, with no warning. When the
 authorization does not come in time, what an edge does with the refusal
 depends on its release:
 
@@ -578,23 +578,55 @@ The keys change, and the first start after the change goes without the reset
 (the edges wait out their idle timeout as before), when the relay first
 registers (it had no secret), when the manager rotates its secret
 (`rotate_secret`: the new secret keys the next start), and when a listener
-moves to another address. A reset is not `CLOSE_SHUTTING_DOWN`: an edge takes
-it as any lost connection (`relay_stopping: false` on its `Tunnel disconnected
-from relay` Warning), connects again after its usual second, and does not take
-a refused bind after it for the relay's restart. So under `require_bind_auth:
-true` an edge back before the manager has sent its tunnel's token again meets
-the window above as on the table's v0.118.0 row, or, up to v0.117.0, stays
-`connecting`; up to v0.21.0 the idle timeout hid that after a crash too. **A
-crash cannot be scheduled after the edges' upgrade the way a restart can, so
-upgrade every edge carrying QUIC relay tunnels past v0.117.0 before running a
-relay of this release with `require_bind_auth: true`** at all. The restart onto
-this release resets nothing, because the binary it replaces drew random keys.
+moves to another address.
+
+A reset is not `CLOSE_SHUTTING_DOWN`. An edge takes it as any lost connection
+(`relay_stopping: false` on its `Tunnel disconnected from relay` Warning) and
+connects again after its usual second, to this relay whatever other relay its
+tunnel has (every edge release stays on the relay it was on unless it fails to
+reconnect), and an edge after v0.118.0 does not take a refusal after it for the
+relay's restart. Under `require_bind_auth: true` it is back long before the
+manager has sent its tunnel's authorization again, as an edge is after a stop,
+and a start after a kill holds its bind just as any start does: `main` opens
+the hold (§ Binds Held for Their Tokens) and `QuicServer::bind` derives the
+keys from the node secret in the config file before the QUIC listener is up, so
+no edge reaches the restarted relay before either. Every edge release therefore
+comes back when its authorization arrives, an edge up to v0.117.0 included,
+with no refusal raised on either side. Only a refusal differs from a stop's — a
+bind whose hold ran out, or that found no room. An edge after v0.118.0 has
+opened no restart window, so it raises its Critical `Tunnel bind rejected by
+relay` even within 15 s, where after a stop the only refusal that comes that
+soon (no room) is a Warning; a later refusal is the Critical after a stop too,
+and an edge at v0.118.0 or up to v0.117.0 does what the table in § Stopping
+says either way. A tunnel with two relays is not split by a kill: both its
+edges come back to this relay and wait there for the authorization. When it
+does not come, they reach the other relay only once the hold has run out and an
+edge from v0.118.0 on has read the refusal — up to 60 s after the start while
+the manager cannot be reached — where after a stop an edge after v0.118.0 goes
+to the other relay at once, and after a kill of a relay up to v0.21.0 an edge
+did nothing for its 25 s idle timeout, then connected to the relay it had been
+on again. A relay without the hold gains only time: a strict relay with no
+manager refuses every bind whatever happens, and one that takes binds without
+tokens takes them at once.
+
+Nothing needs upgrading first for the reset. The restart onto this release
+resets nothing, because the binary it replaces drew random keys; after it, a
+kill exposes an edge up to v0.117.0 to no more than any restart of this release
+does, and to less than a restart of v0.21.0 did, whose edges came back after
+their idle timeout to a relay that refused a bind without its token at once.
 
 Pinned by `server::reset_tests` (a killed relay restarted with its secret
 resets the edge's connection, and 48 edges' at once within a second; one with
-another secret, or none, does not) and
-`tests/shutdown.rs` (`a_relay_killed_and_restarted_resets_every_edge_connection`,
-and under `viewer-distribution`
+another secret, or none, does not),
+`session::held_bind_tests::edges_reset_by_a_killed_relay_are_held_for_their_tokens`
+(the reset and the hold together: a strict relay with a node secret, killed
+with a tunnel up and started again with its hold open, resets both edges, holds
+their binds on their new connections, and has the tunnel up again when its
+authorization arrives, with nothing refused) and `tests/shutdown.rs`
+(`a_relay_killed_and_restarted_resets_every_edge_connection`,
+`a_strict_relay_killed_and_restarted_resets_its_edges_and_holds_their_binds` —
+the binary, strict, with a manager nobody answers at and a node secret — and
+under `viewer-distribution`
 `a_relay_killed_and_restarted_resets_every_distribution_ingest_connection`).
 
 ### Binds Held for Their Tokens
@@ -603,8 +635,9 @@ and under `viewer-distribution`
 `require_bind_auth` is on and that has a manager to send it its tokens
 (`manager.enabled`) holds binds from its start
 (`TunnelRouter::expect_tokens_from_manager`, called before the QUIC listener is
-up) until `AFTER_MANAGER` (30 s) after it first authenticated with the manager,
-or `BEFORE_MANAGER` (60 s) after the start while it has not; a manager link
+up, at every start, one after a kill included) until `AFTER_MANAGER` (30 s)
+after it first authenticated with the manager, or `BEFORE_MANAGER` (60 s) after
+the start while it has not; a manager link
 that authenticates later, or again, opens nothing. A relay with no manager
 holds nothing, since nothing would send the tokens, and neither does one that
 takes binds without them.
@@ -654,10 +687,12 @@ that fails its token gets no `Ack`), which no edge takes as final: each sends
 its `Register` again every 5 s, or every second while it searches, so its slot
 is latched at the first one after the tokens.
 
-Pinned by `session::held_bind_tests` (real QUIC on loopback),
-`bind_hold::tests`, `manager::client::held_bind_window_tests` and
-`a_strict_relay_holds_a_bind_until_its_manager_sends_the_tokens` in
-`tests/shutdown.rs` (the relay binary).
+Pinned by `session::held_bind_tests` (real QUIC on loopback; with a killed
+relay's reset too, `edges_reset_by_a_killed_relay_are_held_for_their_tokens`),
+`bind_hold::tests`, `manager::client::held_bind_window_tests` and, in
+`tests/shutdown.rs` (the relay binary),
+`a_strict_relay_holds_a_bind_until_its_manager_sends_the_tokens` and
+`a_strict_relay_killed_and_restarted_resets_its_edges_and_holds_their_binds`.
 
 ## The Per-Connection Cap
 

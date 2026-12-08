@@ -415,3 +415,70 @@ async fn a_strict_relay_holds_a_bind_until_its_manager_sends_the_tokens() {
         assert_eq!(answer["type"], first, "with a manager: {with_manager}: {answer}");
     }
 }
+
+/// Both at once, on the binary: a strict relay with a manager to send its
+/// tokens and a node secret in its config file is killed and started again.
+/// The edge's connection from before is reset at its next packet, and the bind
+/// it makes on its next connection, back before any token could have come, is
+/// held rather than refused: `main` opens the hold at every start, a start
+/// after a kill included, and derives the keys from the config file, both
+/// before the QUIC listener is up.
+#[tokio::test]
+async fn a_strict_relay_killed_and_restarted_resets_its_edges_and_holds_their_binds() {
+    // A manager nobody answers at, so no tokens come during the test.
+    let manager = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let (quic, api) = free_ports();
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::json!({
+        "quic_addrs": [quic.to_string()],
+        "api_addrs": [api.to_string()],
+        "udp_relay_enabled": false,
+        "require_bind_auth": true,
+        "manager": {
+            "enabled": true,
+            "urls": [format!("wss://{manager}/ws/node")],
+            "node_id": "relay-1",
+            "node_secret": "a-secret-the-manager-issued",
+        },
+    });
+    let mut relay = Relay::start(dir.path(), &config, api);
+    let endpoint = edge();
+    let dial = endpoint.connect(quic, "relay").unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(20), dial)
+        .await
+        .expect("the relay did not answer")
+        .unwrap();
+
+    relay.signal("-KILL");
+    let killed = relay.exits_by(Instant::now() + Duration::from_secs(5));
+    assert!(!killed.success(), "{killed}");
+    let _restarted = Relay::start(dir.path(), &config, api);
+
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"anyone there?").await.unwrap();
+    let why = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("the edge's connection outlived the relay that held it");
+    assert!(matches!(why, ConnectionError::Reset), "{why:?}");
+
+    let dial = endpoint.connect(quic, "relay").unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(20), dial)
+        .await
+        .expect("the restarted relay did not answer")
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let bind = EdgeMessage::TunnelBind {
+        tunnel_id: uuid::Uuid::new_v4(),
+        direction: TunnelDirection::Egress,
+        protocol: TunnelProtocol::Udp,
+        bind_token: Some("a bind token".into()),
+    };
+    write_message(&mut send, &bind).await.unwrap();
+    write_message(&mut send, &EdgeMessage::Ping).await.unwrap();
+    let answer: RelayMessage = tokio::time::timeout(Duration::from_secs(5), read_message(&mut recv))
+        .await
+        .expect("no answer")
+        .unwrap();
+    let answer = serde_json::to_value(&answer).unwrap();
+    assert_eq!(answer["type"], "pong", "{answer}");
+}

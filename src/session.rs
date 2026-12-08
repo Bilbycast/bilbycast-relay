@@ -2544,6 +2544,114 @@ mod held_bind_tests {
             Some("per-connection tunnel limit exceeded")
         );
     }
+
+    /// A strict relay's state, with no window of its own: one that has run
+    /// for a while.
+    fn strict_context() -> (Arc<SessionContext>, mpsc::Receiver<Event>) {
+        let (event_sender, events) = crate::manager::event_channel();
+        let ctx = crate::server::create_session_context(
+            Arc::new(RelayStats::new()),
+            event_sender,
+            true,
+            64,
+            100,
+        );
+        (ctx, events)
+    }
+
+    /// A strict relay with a node secret is killed — no close reaches its edges
+    /// — and started again on the same address with the same secret, as
+    /// `main` starts it: holding binds for the tokens its manager is to send
+    /// again. The edges' connections from before are reset at their next
+    /// packet (`server::EndpointKeys`), so they are back at once, before any
+    /// token; their binds on the new connections are held rather than
+    /// refused, and the tunnel is up again when its authorization comes, with
+    /// nothing refused. `server::reset_tests` drives the reset on its own,
+    /// and the tests above the hold on its own.
+    #[tokio::test]
+    async fn edges_reset_by_a_killed_relay_are_held_for_their_tokens() {
+        use crate::server::reset_tests::{certificate, config};
+        use crate::server::QuicServer;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "127.0.0.1:0".parse().unwrap(), Some("s3cret"));
+        let cert = certificate(dir.path());
+        let id = Uuid::new_v4();
+
+        // The relay before the kill, with the tunnel's tokens, on a runtime of
+        // its own: dropping that runtime drops every connection unclosed.
+        let server = QuicServer::bind(&config).unwrap();
+        let addr = server.local_addrs()[0];
+        let (before, _events) = strict_context();
+        authorize(&before, id);
+        let (kill, killed) = tokio::sync::oneshot::channel::<()>();
+        let relay = std::thread::spawn(move || {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = server.run(before, std::future::pending()) => {}
+                    _ = killed => {}
+                }
+            });
+            drop(runtime);
+        });
+        let mut ingress = Edge::connect(addr, &cert).await;
+        let mut egress = Edge::connect(addr, &cert).await;
+        ingress.bind(id, Ingress, Some(INGRESS)).await;
+        egress.bind(id, Egress, Some(EGRESS)).await;
+        let notice = ingress.notice().await.unwrap();
+        assert!(ready(&notice, id), "{notice:?}");
+        assert_passes(id, &mut ingress, &mut egress).await;
+        kill.send(()).unwrap();
+        relay.join().unwrap();
+
+        let (after, mut events) = strict_context();
+        after.router.expect_tokens_from_manager_within(bounds(LONG));
+        let restarted = QuicServer::bind(&crate::config::RelayConfig {
+            quic_addrs: Some(vec![addr.to_string()]),
+            ..config
+        })
+        .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn(restarted.run(after.clone(), async {
+            let _ = stopped.await;
+        }));
+
+        for edge in [&ingress, &egress] {
+            // Its next packet, if what it had in flight has not drawn the
+            // reset already.
+            if let Ok(mut stream) = edge.connection.open_uni().await {
+                let _ = stream.write_all(b"anyone there?").await;
+            }
+            let why = tokio::time::timeout(Duration::from_secs(3), edge.connection.closed())
+                .await
+                .expect("the edge's connection outlived the relay that held it");
+            assert!(matches!(why, quinn::ConnectionError::Reset), "{why:?}");
+        }
+
+        let mut ingress = Edge::connect(addr, &cert).await;
+        let mut egress = Edge::connect(addr, &cert).await;
+        held(&mut ingress, id, Ingress, Some(INGRESS)).await;
+        held(&mut egress, id, Egress, Some(EGRESS)).await;
+        assert_eq!(after.router.held_binds(), 2);
+
+        authorize(&after, id);
+        let answers = [ingress.answer().await, egress.answer().await];
+        let first = match &answers {
+            [a, b] if waiting(a, id) && ready(b, id) => &ingress,
+            [a, b] if ready(a, id) && waiting(b, id) => &egress,
+            other => panic!("{other:?}"),
+        };
+        let notice = first.notice().await.unwrap();
+        assert!(ready(&notice, id), "{notice:?}");
+        assert_passes(id, &mut ingress, &mut egress).await;
+        holds(&after, 0).await;
+        assert_eq!(refusals(&mut events), 0);
+
+        let _ = stop.send(());
+        run.await.unwrap();
+    }
 }
 
 #[cfg(test)]
