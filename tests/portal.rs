@@ -1226,3 +1226,58 @@ async fn a_lost_beat_is_not_reported_to_the_viewer() {
         "an unreachable manager stopped the player: {body}"
     );
 }
+
+/// systemd stops the portal with SIGTERM (`KillSignal=SIGTERM` in
+/// `packaging/bilbycast-portal.service`): it stops gracefully and exits 0.
+/// Up to relay v0.21.0 it listened for SIGINT alone, so SIGTERM killed it
+/// mid-request.
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_the_portal_cleanly() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config = dir.path().join("portal.json");
+    let cfg = serde_json::json!({
+        "listen_addr": format!("127.0.0.1:{port}"),
+        "manager_url": "https://manager.example",
+        "manager_token": SERVICE_TOKEN,
+    });
+    std::fs::write(&config, cfg.to_string()).unwrap();
+    let mut portal = Command::new(env!("CARGO_BIN_EXE_bilbycast-portal"))
+        .arg("--config")
+        .arg(&config)
+        .env_remove("BILBYCAST_PORTAL_TOKEN")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // A stop is listened for before the portal listens: once it does, SIGTERM
+    // is heard.
+    let until = Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if let Some(status) = portal.try_wait().unwrap() {
+            panic!("the portal did not start: {status}");
+        }
+        assert!(Instant::now() < until, "the portal did not listen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let pid = portal.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = portal.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > until {
+            let _ = portal.kill();
+            panic!("the portal did not stop on SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
+}
