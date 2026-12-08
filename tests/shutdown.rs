@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The relay binary stopped as systemd stops it, with SIGTERM
-//! (`packaging/bilbycast-relay.service`).
+//! (`packaging/bilbycast-relay.service`), and started again.
 //!
 //! `server::shutdown_tests` drives the close itself; this is the whole path,
 //! from the signal to the edge being told and the process exiting 0. Up to
 //! v0.21.0 SIGTERM killed the relay with every connection open, and each edge
-//! found out at its 25 s idle timeout.
+//! found out at its 25 s idle timeout. An edge told so is back at once, before
+//! the manager has sent the started relay its tunnels' tokens again, and
+//! `session::held_bind_tests` drives what a strict relay does with its bind;
+//! here is only that the binary holds it when a manager is to send the tokens.
 
 #![cfg(unix)]
 
@@ -20,7 +23,10 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
-use bilbycast_relay::protocol::{ALPN_RELAY, CLOSE_SHUTTING_DOWN, RELAY_SHUTTING_DOWN};
+use bilbycast_relay::protocol::{
+    ALPN_RELAY, CLOSE_SHUTTING_DOWN, EdgeMessage, RELAY_SHUTTING_DOWN, RelayMessage,
+    TunnelDirection, TunnelProtocol, read_message, write_message,
+};
 
 /// The relay makes its own certificate when it is given none.
 #[derive(Debug)]
@@ -93,6 +99,31 @@ impl Drop for Relay {
 }
 
 impl Relay {
+    /// The relay binary, run with `args` in `dir`, once its REST API is up.
+    /// It listens for a stop before it binds anything, so an edge that reaches
+    /// it is one whose relay hears SIGTERM.
+    fn start(dir: &std::path::Path, api: std::net::SocketAddr, args: &[&str]) -> Self {
+        let mut relay = Relay(
+            Command::new(env!("CARGO_BIN_EXE_bilbycast-relay"))
+                .args(args)
+                .args(["--api-addrs", &api.to_string(), "--no-udp-relay"])
+                .current_dir(dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(api).is_err() {
+            if let Some(status) = relay.0.try_wait().unwrap() {
+                panic!("the relay did not start: {status}");
+            }
+            assert!(Instant::now() < until, "the relay did not listen");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        relay
+    }
+
     /// The process's exit, by `until`.
     fn exits_by(&mut self, until: Instant) -> std::process::ExitStatus {
         loop {
@@ -110,28 +141,11 @@ async fn sigterm_closes_every_edge_connection_and_exits_0() {
     let quic = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let mut relay = Relay(
-        Command::new(env!("CARGO_BIN_EXE_bilbycast-relay"))
-            .args(["--quic-addrs", &quic.to_string(), "--api-addrs", &api.to_string(), "--no-udp-relay"])
-            .current_dir(dir.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut relay = Relay::start(dir.path(), api, &["--quic-addrs", &quic.to_string()]);
 
-    // The relay listens for a stop before it binds anything, so an edge that
-    // reaches it is one whose relay hears SIGTERM. One dial, which quinn sends
-    // again until the relay is there: a dial given up would be left on the relay
-    // half made, which it waits on at its stop for up to `GRACE`.
-    let until = Instant::now() + Duration::from_secs(20);
-    while std::net::TcpStream::connect(api).is_err() {
-        if let Some(status) = relay.0.try_wait().unwrap() {
-            panic!("the relay did not start: {status}");
-        }
-        assert!(Instant::now() < until, "the relay did not listen");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // One dial, which quinn sends again until the relay is there: a dial given
+    // up would be left on the relay half made, which it waits on at its stop for
+    // up to `GRACE`.
     let endpoint = edge();
     let conn = tokio::time::timeout(Duration::from_secs(20), endpoint.connect(quic, "relay").unwrap())
         .await
@@ -156,4 +170,53 @@ async fn sigterm_closes_every_edge_connection_and_exits_0() {
     let by = killed + bilbycast_relay::shutdown::GRACE + Duration::from_millis(1500);
     let status = tokio::task::spawn_blocking(move || relay.exits_by(by)).await.unwrap();
     assert!(status.success(), "{status}");
+}
+
+/// A relay with `require_bind_auth` that a manager is to send its tokens holds
+/// a bind it has no tokens for, where one with no manager refuses it at once:
+/// the bind goes unanswered while the ping after it is answered.
+#[tokio::test]
+async fn a_strict_relay_holds_a_bind_until_its_manager_sends_the_tokens() {
+    // A manager nobody answers at, so no tokens come during the test.
+    let manager = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    for (with_manager, first) in [(false, "tunnel_down"), (true, "pong")] {
+        let quic = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = serde_json::json!({ "require_bind_auth": true });
+        if with_manager {
+            config["manager"] = serde_json::json!({
+                "enabled": true,
+                "urls": [format!("wss://{manager}/ws/node")],
+                "registration_token": "a registration token",
+            });
+        }
+        std::fs::write(dir.path().join("relay.json"), config.to_string()).unwrap();
+        let _relay = Relay::start(
+            dir.path(),
+            api,
+            &["-c", "relay.json", "--quic-addrs", &quic.to_string()],
+        );
+
+        let endpoint = edge();
+        let conn = tokio::time::timeout(Duration::from_secs(20), endpoint.connect(quic, "relay").unwrap())
+            .await
+            .expect("the relay did not answer")
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let bind = EdgeMessage::TunnelBind {
+            tunnel_id: uuid::Uuid::new_v4(),
+            direction: TunnelDirection::Egress,
+            protocol: TunnelProtocol::Udp,
+            bind_token: Some("a bind token".into()),
+        };
+        write_message(&mut send, &bind).await.unwrap();
+        write_message(&mut send, &EdgeMessage::Ping).await.unwrap();
+        let answer: RelayMessage = tokio::time::timeout(Duration::from_secs(5), read_message(&mut recv))
+            .await
+            .expect("no answer")
+            .unwrap();
+        let answer = serde_json::to_value(&answer).unwrap();
+        assert_eq!(answer["type"], first, "with a manager: {with_manager}: {answer}");
+    }
 }

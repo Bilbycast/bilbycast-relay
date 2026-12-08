@@ -338,6 +338,17 @@ async fn relay() -> Result<()> {
                 mgr_config.urls.len(),
                 mgr_config.urls.join(", ")
             );
+            // It holds no bind tokens until the manager has sent them again:
+            // binds wait for them a while rather than be refused.
+            if config.require_bind_auth {
+                ctx.router.expect_tokens_from_manager();
+                tracing::info!(
+                    "require_bind_auth=true — until the manager has sent each tunnel's \
+                     authorization again, a bind of a tunnel without one is held for it, \
+                     for up to {:?}",
+                    bilbycast_relay::bind_hold::HOLD
+                );
+            }
             Some(manager::client::start_manager_client(
                 mgr_config.clone(),
                 ctx.clone(),

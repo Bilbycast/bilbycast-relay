@@ -804,6 +804,7 @@ where
                 "auth_ok" => {
                     tracing::info!("Authenticated with manager");
                     relay_stats.mark_manager_connected();
+                    ctx.router.manager_authenticated();
                     event_sender.emit(super::events::EventSeverity::Info, category::MANAGER, "Connected to manager");
                     if creds.accepted()
                         && let Some(secret) = &creds.config.node_secret
@@ -833,6 +834,7 @@ where
                     let node_secret = payload["node_secret"].as_str().unwrap_or("").to_string();
                     tracing::info!("Registered with manager: node_id={node_id}");
                     relay_stats.mark_manager_connected();
+                    ctx.router.manager_authenticated();
                     event_sender.emit(super::events::EventSeverity::Info, category::MANAGER, "Connected to manager");
 
                     if !node_id.is_empty() && !node_secret.is_empty() {
@@ -4966,6 +4968,45 @@ mod tunnel_counter_tests {
             let bps = sample().await;
             // 80 000 bits in 200 ms, and no more than that.
             assert!((1..=400_000).contains(&bps), "REST {rest}, ingress {ingress}: {bps}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod held_bind_window_tests {
+    //! A relay that has just started holds binds for the tokens the manager is
+    //! to send it again until a while after it authenticated (`crate::bind_hold`).
+    use super::rotation_tests::{Relay, auth_ok, authenticate, manager_config};
+    use super::*;
+    use crate::bind_hold::Bounds;
+
+    /// Authenticating, with a secret or by registering, starts the while after
+    /// which binds are held no more.
+    #[tokio::test]
+    async fn binds_are_held_only_a_while_after_the_manager_took_the_relay() {
+        let register_ack = serde_json::json!({
+            "type": "register_ack",
+            "payload": { "node_id": "node-9", "node_secret": "issued-secret" }
+        });
+        for (manager, reply) in [
+            (manager_config(Some("a secret"), None), auth_ok()),
+            (manager_config(None, Some("one-time-token")), register_ack),
+        ] {
+            let reply_type = reply["type"].clone();
+            let mut relay = Relay::new(manager);
+            let after_manager = Duration::from_millis(500);
+            let long = Duration::from_secs(60);
+            let bounds = Bounds { hold: long, before_manager: long, after_manager, ..Bounds::default() };
+            relay.ctx.router.expect_tokens_from_manager_within(bounds);
+            let mut creds = relay.credentials();
+            let (_, ()) = relay
+                .session(&mut creds, |mut ws| async move {
+                    authenticate(&mut ws, reply).await;
+                })
+                .await;
+            assert!(relay.ctx.router.holds_binds(), "the while has only begun");
+            tokio::time::sleep(after_manager).await;
+            assert!(!relay.ctx.router.holds_binds(), "still held after {reply_type}");
         }
     }
 }

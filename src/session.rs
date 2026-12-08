@@ -9,17 +9,19 @@
 //! traffic only from the two connections bound to it, each as the side it bound
 //! ([`TunnelRouter::route`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use dashmap::DashMap;
+use futures_util::StreamExt;
 use quinn::Connection;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use uuid::Uuid;
 
+use crate::bind_hold::MAX_HELD_PER_CONNECTION;
 use crate::manager::events::{EventSender, EventSeverity, category};
 use crate::protocol::*;
 use crate::stats::RelayStats;
@@ -208,12 +210,46 @@ async fn handle_control_stream(
     // (`RelayConfig::max_tunnels_per_connection`). It has bound no others. Once
     // there are as many as the cap, those it was refused, has unbound or lost
     // with their tunnel are taken out, and those another connection took over,
-    // but for the ones the router remembers it had. So neither this nor what the
-    // router holds for the connection is ever larger than the cap.
+    // but for the ones the router remembers it had, and those held for their
+    // tokens (`holding`). So neither this nor what the router holds for the
+    // connection, with what it may yet bind, is ever larger than the cap.
     let mut bound: HashSet<(Uuid, TunnelDirection)> = HashSet::new();
 
+    // The binds held for their tunnel's tokens (`TunnelRouter::hold`): each a
+    // task that ends when the tokens come or the hold runs out, and is then
+    // answered here as any bind is. One is aborted, unanswered, when its side
+    // is unbound or bound again, and all of them with the connection, since
+    // dropping the set aborts what is in it.
+    let mut held: JoinSet<(Uuid, TunnelProtocol, TunnelEndpoint)> = JoinSet::new();
+    let mut holding: HashMap<(Uuid, TunnelDirection), AbortHandle> = HashMap::new();
+
+    // Whole messages, read on beside the holds: a read cut short by a hold
+    // that ends would lose what it had read of a message, and the next item
+    // of a stream loses nothing.
+    let messages = futures_util::stream::unfold(recv, |recv| async move {
+        let parsed = read_message_resilient::<EdgeMessage>(recv).await;
+        Some((parsed, recv))
+    });
+    tokio::pin!(messages);
+
     loop {
-        let parsed = read_message_resilient::<EdgeMessage>(recv).await?;
+        let parsed = tokio::select! {
+            parsed = messages.next() => parsed.expect("an unfold that always yields")?,
+            Some(ended) = held.join_next_with_id() => {
+                match ended {
+                    Ok((task, (tunnel_id, protocol, endpoint))) => {
+                        // Not if its side has been unbound or bound again since.
+                        let side = (tunnel_id, endpoint.direction);
+                        if holding.get(&side).is_some_and(|h| h.id() == task) {
+                            holding.remove(&side);
+                            bind_and_answer(ctx, send, connection, connection_id, tunnel_id, protocol, endpoint).await?;
+                        }
+                    }
+                    Err(ended) => holding.retain(|_, h| h.id() != ended.id()),
+                }
+                continue;
+            }
+        };
 
         let msg = match parsed {
             ParsedMessage::Known(msg) => msg,
@@ -254,7 +290,8 @@ async fn handle_control_stream(
                 let cap = ctx.max_tunnels_per_connection as usize;
                 if bound.len() >= cap {
                     bound.retain(|(id, direction)| {
-                        ctx.router.has_bound(id, *direction, connection_id)
+                        holding.contains_key(&(*id, *direction))
+                            || ctx.router.has_bound(id, *direction, connection_id)
                     });
                 }
                 if bound.len() >= cap && !bound.contains(&side) {
@@ -302,44 +339,36 @@ async fn handle_control_stream(
                 };
 
                 bound.insert(side);
-                match ctx.router.bind(tunnel_id, protocol, endpoint) {
-                    BindResult::Refused => {
-                        tracing::warn!(
-                            "Connection '{connection_id}' bind rejected for tunnel {tunnel_id} — invalid bind_token"
-                        );
-                        ctx.event_sender.emit_with_id_and_details(EventSeverity::Warning, category::TUNNEL, "Tunnel bind rejected: invalid token", &tunnel_id.to_string(), serde_json::json!({ "remote_addr": connection.remote_address().to_string() }));
-                        write_message(
-                            send,
-                            &RelayMessage::TunnelDown {
-                                tunnel_id,
-                                reason: "bind authentication failed".to_string(),
-                            },
-                        )
-                        .await?;
-                    }
-                    BindResult::Active => {
-                        tracing::info!("Tunnel {tunnel_id} is now active (both sides bound)");
-                        ctx.event_sender.emit_with_id_and_details(EventSeverity::Info, category::TUNNEL, "Tunnel active (both sides bound)", &tunnel_id.to_string(), serde_json::json!({ "direction": format!("{:?}", direction) }));
-
-                        // Notify this edge
-                        write_message(send, &RelayMessage::TunnelReady { tunnel_id }).await?;
-
-                        // Notify peer (use connection_id for DashMap lookup)
-                        if let Some(peer_id) = peer_connection_id(ctx, &tunnel_id, direction) {
-                            notify_tunnel_ready(ctx, &peer_id, tunnel_id).await;
-                        }
-                    }
-                    BindResult::Waiting => {
-                        tracing::info!("Tunnel {tunnel_id} waiting for peer");
-                        ctx.event_sender.emit_with_id_and_details(EventSeverity::Info, category::TUNNEL, format!("Tunnel waiting: {:?} side bound", direction), &tunnel_id.to_string(), serde_json::json!({ "direction": format!("{:?}", direction) }));
-                        write_message(send, &RelayMessage::TunnelWaiting { tunnel_id }).await?;
-                    }
+                // A bind of a side held already takes its place.
+                if let Some(older) = holding.remove(&side) {
+                    older.abort();
                 }
+                if holding.len() < MAX_HELD_PER_CONNECTION
+                    && let Some(hold) = ctx.router.hold(tunnel_id)
+                {
+                    tracing::info!(
+                        "Connection '{connection_id}' bind of tunnel {tunnel_id} held until the manager sends the tunnel's tokens: the relay has just started"
+                    );
+                    let router = ctx.router.clone();
+                    let task = held.spawn(async move {
+                        router.wait_for_tokens(&hold).await;
+                        (tunnel_id, protocol, endpoint)
+                    });
+                    holding.insert(side, task);
+                    continue;
+                }
+                bind_and_answer(ctx, send, connection, connection_id, tunnel_id, protocol, endpoint).await?;
             }
 
             EdgeMessage::TunnelUnbind { tunnel_id } => {
                 tracing::info!("Connection '{connection_id}' unbinding tunnel {tunnel_id}");
                 ctx.event_sender.emit_with_id(EventSeverity::Info, category::TUNNEL, "Tunnel unbound by edge", &tunnel_id.to_string());
+                // A bind of it that is held goes unanswered.
+                for direction in [TunnelDirection::Ingress, TunnelDirection::Egress] {
+                    if let Some(hold) = holding.remove(&(tunnel_id, direction)) {
+                        hold.abort();
+                    }
+                }
                 if let Some(peer_id) = ctx.router.unbind(&tunnel_id, connection_id) {
                     notify_peer_gone(ctx, &peer_id, tunnel_id, PEER_UNBOUND).await;
                 }
@@ -373,6 +402,55 @@ async fn handle_control_stream(
             }
         }
     }
+}
+
+/// Bind `endpoint` if the token it shows is the side's, and answer the bind on
+/// the control stream: `TunnelReady`, `TunnelWaiting`, or `TunnelDown` if it is
+/// refused.
+async fn bind_and_answer(
+    ctx: &Arc<SessionContext>,
+    send: &mut quinn::SendStream,
+    connection: &Connection,
+    connection_id: &str,
+    tunnel_id: Uuid,
+    protocol: TunnelProtocol,
+    endpoint: TunnelEndpoint,
+) -> Result<()> {
+    let direction = endpoint.direction;
+    match ctx.router.bind(tunnel_id, protocol, endpoint) {
+        BindResult::Refused => {
+            tracing::warn!(
+                "Connection '{connection_id}' bind rejected for tunnel {tunnel_id} — invalid bind_token"
+            );
+            ctx.event_sender.emit_with_id_and_details(EventSeverity::Warning, category::TUNNEL, "Tunnel bind rejected: invalid token", &tunnel_id.to_string(), serde_json::json!({ "remote_addr": connection.remote_address().to_string() }));
+            write_message(
+                send,
+                &RelayMessage::TunnelDown {
+                    tunnel_id,
+                    reason: "bind authentication failed".to_string(),
+                },
+            )
+            .await?;
+        }
+        BindResult::Active => {
+            tracing::info!("Tunnel {tunnel_id} is now active (both sides bound)");
+            ctx.event_sender.emit_with_id_and_details(EventSeverity::Info, category::TUNNEL, "Tunnel active (both sides bound)", &tunnel_id.to_string(), serde_json::json!({ "direction": format!("{:?}", direction) }));
+
+            // Notify this edge
+            write_message(send, &RelayMessage::TunnelReady { tunnel_id }).await?;
+
+            // Notify peer (use connection_id for DashMap lookup)
+            if let Some(peer_id) = peer_connection_id(ctx, &tunnel_id, direction) {
+                notify_tunnel_ready(ctx, &peer_id, tunnel_id).await;
+            }
+        }
+        BindResult::Waiting => {
+            tracing::info!("Tunnel {tunnel_id} waiting for peer");
+            ctx.event_sender.emit_with_id_and_details(EventSeverity::Info, category::TUNNEL, format!("Tunnel waiting: {:?} side bound", direction), &tunnel_id.to_string(), serde_json::json!({ "direction": format!("{:?}", direction) }));
+            write_message(send, &RelayMessage::TunnelWaiting { tunnel_id }).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Accept and forward data streams (TCP tunnel connections) from this edge.
@@ -1088,6 +1166,17 @@ mod bound_sender_tests {
                 match soon("an answer", read_message(&mut self.recv)).await.unwrap() {
                     RelayMessage::Pong => return answers,
                     answer => answers.push(answer),
+                }
+            }
+        }
+
+        /// The next answer on the control stream, past any `Pong`: one that
+        /// comes of itself, such as that of a bind held for its tokens.
+        pub(super) async fn answer(&mut self) -> RelayMessage {
+            loop {
+                match soon("an answer", read_message(&mut self.recv)).await.unwrap() {
+                    RelayMessage::Pong => continue,
+                    answer => return answer,
                 }
             }
         }
@@ -2020,6 +2109,305 @@ mod shown_token_tests {
             authorize(&ctx, id);
             assert_passes(id, &mut ingress, &mut egress).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod held_bind_tests {
+    //! Binds held for their tokens while a relay that has just started waits
+    //! for the manager to send them again (`crate::bind_hold`).
+    use super::bound_sender_tests::{Edge, assert_passes, soon};
+    use super::test_relay::{start_relay_capped, start_relay_with};
+    use super::*;
+    use crate::bind_hold::Bounds;
+    use crate::manager::events::Event;
+    use rustls::pki_types::CertificateDer;
+    use std::net::SocketAddr;
+    use tokio::sync::mpsc;
+    use tokio::time::{Instant, sleep};
+    use TunnelDirection::{Egress, Ingress};
+
+    const INGRESS: &str = "ingress token";
+    const EGRESS: &str = "egress token";
+    const REFUSED: &str = "bind authentication failed";
+
+    /// A hold that does not run out during a test.
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn bounds(hold: Duration) -> Bounds {
+        Bounds { hold, before_manager: LONG, after_manager: LONG, ..Bounds::default() }
+    }
+
+    /// A relay with `require_bind_auth` that has just started, and is to be
+    /// sent its tokens by a manager, holding binds `bounds` allow.
+    fn start_holding(
+        bounds: Bounds,
+    ) -> (SocketAddr, CertificateDer<'static>, Arc<SessionContext>, mpsc::Receiver<Event>) {
+        let (relay, cert, ctx, events) = start_relay_capped(true, 64, 100);
+        ctx.router.expect_tokens_from_manager_within(bounds);
+        (relay, cert, ctx, events)
+    }
+
+    fn authorize(ctx: &Arc<SessionContext>, id: Uuid) {
+        authorize_tunnel(ctx, id, INGRESS, EGRESS);
+    }
+
+    fn bind(tunnel_id: Uuid, direction: TunnelDirection, token: Option<&str>) -> EdgeMessage {
+        EdgeMessage::TunnelBind {
+            tunnel_id,
+            direction,
+            protocol: TunnelProtocol::Udp,
+            bind_token: token.map(str::to_owned),
+        }
+    }
+
+    /// Bind a side and find it held: the relay answers the ping that follows,
+    /// and not the bind.
+    async fn held(edge: &mut Edge, id: Uuid, side: TunnelDirection, token: Option<&str>) {
+        let answers = edge.tell(&bind(id, side, token)).await;
+        assert!(answers.is_empty(), "{answers:?}");
+    }
+
+    fn waiting(answer: &RelayMessage, id: Uuid) -> bool {
+        matches!(answer, RelayMessage::TunnelWaiting { tunnel_id } if *tunnel_id == id)
+    }
+
+    fn ready(answer: &RelayMessage, id: Uuid) -> bool {
+        matches!(answer, RelayMessage::TunnelReady { tunnel_id } if *tunnel_id == id)
+    }
+
+    fn down(answer: RelayMessage) -> String {
+        match answer {
+            RelayMessage::TunnelDown { reason, .. } => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn holds(ctx: &SessionContext, want: usize) {
+        soon("the holds to settle", async {
+            while ctx.router.held_binds() != want {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+    }
+
+    /// How many binds were refused for their token, as the events say it.
+    fn refusals(events: &mut mpsc::Receiver<Event>) -> usize {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.message == "Tunnel bind rejected: invalid token")
+            .count()
+    }
+
+    /// The edge is back before the tokens: its bind waits for them, and is
+    /// answered when they come as any bind is, with nothing refused. The
+    /// connection goes on meanwhile.
+    #[tokio::test]
+    async fn a_bind_held_for_its_tokens_is_answered_when_they_come() {
+        let (relay, cert, ctx, mut events) = start_holding(bounds(LONG));
+        let id = Uuid::new_v4();
+        let mut ingress = Edge::connect(relay, &cert).await;
+        held(&mut ingress, id, Ingress, Some(INGRESS)).await;
+        assert_eq!(ctx.router.held_binds(), 1);
+
+        let other = Uuid::new_v4();
+        authorize(&ctx, other);
+        ingress.bind(other, Ingress, Some(INGRESS)).await;
+
+        authorize(&ctx, id);
+        let answer = ingress.answer().await;
+        assert!(waiting(&answer, id), "{answer:?}");
+        holds(&ctx, 0).await;
+        let mut egress = Edge::connect(relay, &cert).await;
+        egress.bind(id, Egress, Some(EGRESS)).await;
+        let notice = ingress.notice().await.unwrap();
+        assert!(ready(&notice, id), "{notice:?}");
+        assert_passes(id, &mut ingress, &mut egress).await;
+        assert_eq!(refusals(&mut events), 0);
+    }
+
+    /// Both edges are back before the tokens: the tunnel is up once they come.
+    #[tokio::test]
+    async fn both_sides_held_meet_when_the_tokens_come() {
+        let (relay, cert, ctx, mut events) = start_holding(bounds(LONG));
+        let id = Uuid::new_v4();
+        let mut ingress = Edge::connect(relay, &cert).await;
+        let mut egress = Edge::connect(relay, &cert).await;
+        held(&mut ingress, id, Ingress, Some(INGRESS)).await;
+        held(&mut egress, id, Egress, Some(EGRESS)).await;
+
+        authorize(&ctx, id);
+        let answers = [ingress.answer().await, egress.answer().await];
+        let first = match &answers {
+            [a, b] if waiting(a, id) && ready(b, id) => &ingress,
+            [a, b] if ready(a, id) && waiting(b, id) => &egress,
+            other => panic!("{other:?}"),
+        };
+        let notice = first.notice().await.unwrap();
+        assert!(ready(&notice, id), "{notice:?}");
+        assert_passes(id, &mut ingress, &mut egress).await;
+        assert_eq!(refusals(&mut events), 0);
+    }
+
+    /// Tokens that never come: the bind is refused as it was before, once its
+    /// hold has run out, and the tokens that come later reach a bind sent
+    /// again.
+    #[tokio::test]
+    async fn a_held_bind_is_refused_once_its_hold_runs_out() {
+        let hold = Duration::from_millis(300);
+        let (relay, cert, ctx, mut events) = start_holding(bounds(hold));
+        let id = Uuid::new_v4();
+        let mut edge = Edge::connect(relay, &cert).await;
+        let began = Instant::now();
+        held(&mut edge, id, Ingress, Some(INGRESS)).await;
+        assert_eq!(down(edge.answer().await), REFUSED);
+        assert!(began.elapsed() >= hold, "{:?}", began.elapsed());
+        holds(&ctx, 0).await;
+        assert_eq!(refusals(&mut events), 1);
+
+        authorize(&ctx, id);
+        edge.bind(id, Ingress, Some(INGRESS)).await;
+    }
+
+    /// A held bind is checked against the tokens when they come, as any bind
+    /// is: one that shows another token, or none, is refused then.
+    #[tokio::test]
+    async fn a_held_bind_without_the_tokens_that_come_is_refused_then() {
+        let (relay, cert, ctx, mut events) = start_holding(bounds(LONG));
+        let id = Uuid::new_v4();
+        let mut wrong = Edge::connect(relay, &cert).await;
+        let mut none = Edge::connect(relay, &cert).await;
+        held(&mut wrong, id, Ingress, Some(EGRESS)).await;
+        held(&mut none, id, Egress, None).await;
+
+        authorize(&ctx, id);
+        assert_eq!(down(wrong.answer().await), REFUSED);
+        assert_eq!(down(none.answer().await), REFUSED);
+        assert_eq!(refusals(&mut events), 2);
+        assert!(ctx.router.tunnel(&id).is_none());
+    }
+
+    /// Only the want of any tokens is waited out. A bind of a tunnel the relay
+    /// has tokens for is answered at once, refused if it does not show its
+    /// side's.
+    #[tokio::test]
+    async fn a_bind_of_a_tunnel_with_tokens_is_never_held() {
+        let (relay, cert, ctx, _events) = start_holding(bounds(LONG));
+        let id = Uuid::new_v4();
+        authorize(&ctx, id);
+        let mut edge = Edge::connect(relay, &cert).await;
+        for token in [Some("wrong"), Some(EGRESS), None] {
+            assert_eq!(edge.ask(id, Ingress, token).await.as_deref(), Some(REFUSED));
+        }
+        edge.bind(id, Ingress, Some(INGRESS)).await;
+        assert_eq!(ctx.router.held_binds(), 0);
+    }
+
+    /// Binds are held only on a strict relay that a manager is to send its
+    /// tokens, and only until a while after it authenticated with it. A bind
+    /// held by then keeps its own hold.
+    #[tokio::test]
+    async fn binds_are_held_only_while_the_manager_may_still_send_tokens() {
+        let id = Uuid::new_v4();
+
+        // No manager: nothing would send the tokens.
+        let (relay, cert, _ctx, _events) = start_relay_capped(true, 64, 100);
+        let mut edge = Edge::connect(relay, &cert).await;
+        assert_eq!(edge.ask(id, Ingress, Some(INGRESS)).await.as_deref(), Some(REFUSED));
+
+        // Not strict: a bind without tokens is taken.
+        let (relay, cert, ctx) = start_relay_with(false, 64);
+        ctx.router.expect_tokens_from_manager_within(bounds(LONG));
+        let mut edge = Edge::connect(relay, &cert).await;
+        assert_eq!(edge.ask(id, Ingress, Some(INGRESS)).await, None);
+
+        // The manager authenticated, and its while has passed.
+        let after_manager = Duration::from_millis(200);
+        let (relay, cert, ctx, _events) = start_holding(Bounds { after_manager, ..bounds(LONG) });
+        ctx.router.manager_authenticated();
+        let mut early = Edge::connect(relay, &cert).await;
+        held(&mut early, id, Ingress, Some(INGRESS)).await;
+        sleep(after_manager).await;
+        let mut late = Edge::connect(relay, &cert).await;
+        assert_eq!(late.ask(id, Egress, Some(EGRESS)).await.as_deref(), Some(REFUSED));
+        authorize(&ctx, id);
+        let answer = early.answer().await;
+        assert!(waiting(&answer, id), "{answer:?}");
+    }
+
+    /// A held bind goes unanswered when its side is unbound, gives its place
+    /// to a bind of the same side, and goes with its connection.
+    #[tokio::test]
+    async fn a_held_bind_goes_with_its_unbind_its_next_bind_or_its_connection() {
+        let (relay, cert, ctx, _events) = start_holding(bounds(LONG));
+        let mut edge = Edge::connect(relay, &cert).await;
+
+        let unbound = Uuid::new_v4();
+        held(&mut edge, unbound, Ingress, Some(INGRESS)).await;
+        edge.unbind(unbound).await;
+        holds(&ctx, 0).await;
+        authorize(&ctx, unbound);
+        let answers = edge.settle().await;
+        assert!(answers.is_empty(), "{answers:?}");
+
+        let again = Uuid::new_v4();
+        held(&mut edge, again, Ingress, Some("wrong")).await;
+        held(&mut edge, again, Ingress, Some(INGRESS)).await;
+        holds(&ctx, 1).await;
+        authorize(&ctx, again);
+        let answer = edge.answer().await;
+        assert!(waiting(&answer, again), "{answer:?}");
+        let answers = edge.settle().await;
+        assert!(answers.is_empty(), "the first bind was answered too: {answers:?}");
+
+        let mut gone = Edge::connect(relay, &cert).await;
+        held(&mut gone, Uuid::new_v4(), Egress, Some(EGRESS)).await;
+        holds(&ctx, 1).await;
+        gone.connection.close(0u32.into(), b"");
+        holds(&ctx, 0).await;
+    }
+
+    /// A connection holds so many binds, and the relay so many in all; past
+    /// that a bind is refused at once, as before.
+    #[tokio::test]
+    async fn only_so_many_binds_are_held() {
+        let (relay, cert, ctx, _events) = start_holding(bounds(LONG));
+        let mut edge = Edge::connect(relay, &cert).await;
+        for _ in 0..crate::bind_hold::MAX_HELD_PER_CONNECTION {
+            held(&mut edge, Uuid::new_v4(), Ingress, None).await;
+        }
+        assert_eq!(edge.ask(Uuid::new_v4(), Ingress, None).await.as_deref(), Some(REFUSED));
+        let mut other = Edge::connect(relay, &cert).await;
+        held(&mut other, Uuid::new_v4(), Ingress, None).await;
+
+        let (relay, cert, ctx_2, _events) = start_holding(Bounds { held: 2, ..bounds(LONG) });
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut first = Edge::connect(relay, &cert).await;
+        let mut second = Edge::connect(relay, &cert).await;
+        let mut third = Edge::connect(relay, &cert).await;
+        held(&mut first, one, Ingress, Some(INGRESS)).await;
+        held(&mut second, two, Ingress, Some(INGRESS)).await;
+        assert_eq!(third.ask(Uuid::new_v4(), Ingress, None).await.as_deref(), Some(REFUSED));
+        authorize(&ctx_2, one);
+        let answer = first.answer().await;
+        assert!(waiting(&answer, one), "{answer:?}");
+        holds(&ctx_2, 1).await;
+        held(&mut third, Uuid::new_v4(), Ingress, None).await;
+        assert_eq!(ctx.router.held_binds(), crate::bind_hold::MAX_HELD_PER_CONNECTION + 1);
+    }
+
+    /// A held bind counts against the connection's tunnel cap, as a bind does.
+    #[tokio::test]
+    async fn held_binds_count_against_the_tunnel_cap() {
+        let (relay, cert, ctx, _events) = start_relay_capped(true, 64, 2);
+        ctx.router.expect_tokens_from_manager_within(bounds(LONG));
+        let mut edge = Edge::connect(relay, &cert).await;
+        held(&mut edge, Uuid::new_v4(), Ingress, None).await;
+        held(&mut edge, Uuid::new_v4(), Egress, None).await;
+        assert_eq!(
+            edge.ask(Uuid::new_v4(), Ingress, None).await.as_deref(),
+            Some("per-connection tunnel limit exceeded")
+        );
     }
 }
 
