@@ -21,7 +21,7 @@ use quinn::Connection;
 use tokio::task::{AbortHandle, JoinSet};
 use uuid::Uuid;
 
-use crate::bind_hold::MAX_HELD_PER_CONNECTION;
+use crate::bind_hold::{Asker, Lasts, NoRoom, NotHeld};
 use crate::manager::events::{EventSender, EventSeverity, category};
 use crate::protocol::*;
 use crate::stats::RelayStats;
@@ -219,7 +219,12 @@ async fn handle_control_stream(
     // task that ends when the tokens come or the hold runs out, and is then
     // answered here as any bind is. One is aborted, unanswered, when its side
     // is unbound or bound again, and all of them with the connection, since
-    // dropping the set aborts what is in it.
+    // dropping the set aborts what is in it. A side in `bound` and not here
+    // has been answered on this connection, or unbound, so a bind of it again
+    // is held only `bind_hold::HOLD` (`Lasts`): an edge from v0.118.0 on waits
+    // 15 s for that answer. One the cap above has taken out of `bound` is held
+    // as a first bind again, which no edge meets: an edge binds one tunnel on
+    // each connection.
     let mut held: JoinSet<(Uuid, TunnelProtocol, TunnelEndpoint)> = JoinSet::new();
     let mut holding: HashMap<(Uuid, TunnelDirection), AbortHandle> = HashMap::new();
 
@@ -338,24 +343,36 @@ async fn handle_control_stream(
                     shown: bind_token.as_deref().map(TokenDigest::of),
                 };
 
-                bound.insert(side);
+                // The side's first bind on this connection, or one whose
+                // first is held still: no bind of it has been answered here.
+                let first = bound.insert(side) || holding.contains_key(&side);
+                let lasts = if first { Lasts::Window } else { Lasts::Hold };
                 // A bind of a side held already takes its place.
                 if let Some(older) = holding.remove(&side) {
                     older.abort();
                 }
-                if holding.len() < MAX_HELD_PER_CONNECTION
-                    && let Some(hold) = ctx.router.hold(tunnel_id)
-                {
-                    tracing::info!(
-                        "Connection '{connection_id}' bind of tunnel {tunnel_id} held until the manager sends the tunnel's tokens: the relay has just started"
-                    );
-                    let router = ctx.router.clone();
-                    let task = held.spawn(async move {
-                        router.wait_for_tokens(&hold).await;
-                        (tunnel_id, protocol, endpoint)
-                    });
-                    holding.insert(side, task);
-                    continue;
+                let asker = Asker {
+                    ip: connection.remote_address().ip(),
+                    per_ip: ctx.max_connections_per_ip,
+                    on_connection: holding.len(),
+                };
+                match ctx.router.hold(tunnel_id, asker, lasts) {
+                    Ok(hold) => {
+                        tracing::info!(
+                            "Connection '{connection_id}' bind of tunnel {tunnel_id} held until the manager sends the tunnel's tokens: the relay has just started"
+                        );
+                        let router = ctx.router.clone();
+                        let task = held.spawn(async move {
+                            router.wait_for_tokens(&hold).await;
+                            (tunnel_id, protocol, endpoint)
+                        });
+                        holding.insert(side, task);
+                        continue;
+                    }
+                    Err(NotHeld::NoRoom(no_room)) => {
+                        report_no_room(ctx, connection, connection_id, tunnel_id, no_room);
+                    }
+                    Err(NotHeld::NotNow) => {}
                 }
                 bind_and_answer(ctx, send, connection, connection_id, tunnel_id, protocol, endpoint).await?;
             }
@@ -402,6 +419,45 @@ async fn handle_control_stream(
             }
         }
     }
+}
+
+/// A bind that would have been held for its tokens found no room
+/// ([`NoRoom`]), and is refused at once, as before the hold. Somebody who fills
+/// the room keeps the relay's edges from theirs, and is seen in nothing else
+/// but the refusals, which look like bad tokens; so a Warning, at most one in
+/// `bind_hold::NO_ROOM_REPORT_INTERVAL`, counting those since.
+fn report_no_room(
+    ctx: &SessionContext,
+    connection: &Connection,
+    connection_id: &str,
+    tunnel_id: Uuid,
+    no_room: NoRoom,
+) {
+    let limit = no_room.limit.as_str();
+    let cap = no_room.cap;
+    let Some(suppressed) = no_room.report else {
+        tracing::debug!(
+            "Connection '{connection_id}' bind of tunnel {tunnel_id} not held for its tokens: the {limit} holds {cap} already"
+        );
+        return;
+    };
+    tracing::warn!(
+        "Connection '{connection_id}' bind of tunnel {tunnel_id} not held for its tokens: the {limit} holds {cap} already \
+         ({suppressed} more not held since the last report); refusing it"
+    );
+    ctx.event_sender.emit_with_id_and_details(
+        EventSeverity::Warning,
+        category::TUNNEL,
+        "Tunnel bind not held for its tokens: no room",
+        &tunnel_id.to_string(),
+        serde_json::json!({
+            "error_code": "relay_dos_suspect",
+            "remote_addr": connection.remote_address().to_string(),
+            "limit": limit,
+            "cap": cap,
+            "suppressed": suppressed,
+        }),
+    );
 }
 
 /// Bind `endpoint` if the token it shows is the side's, and answer the bind on
@@ -2192,6 +2248,20 @@ mod held_bind_tests {
         .await;
     }
 
+    /// The binds that found no room to be held in, as the events say it: whose
+    /// room, how many it holds, and how many more found none since the last.
+    fn no_room(events: &mut mpsc::Receiver<Event>) -> Vec<(String, u64, u64)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.message == "Tunnel bind not held for its tokens: no room")
+            .map(|event| {
+                let details = event.details.unwrap();
+                assert_eq!(details["error_code"], "relay_dos_suspect");
+                let limit = details["limit"].as_str().unwrap().to_owned();
+                (limit, details["cap"].as_u64().unwrap(), details["suppressed"].as_u64().unwrap())
+            })
+            .collect()
+    }
+
     /// How many binds were refused for their token, as the events say it.
     fn refusals(events: &mut mpsc::Receiver<Event>) -> usize {
         std::iter::from_fn(|| events.try_recv().ok())
@@ -2249,24 +2319,66 @@ mod held_bind_tests {
         assert_eq!(refusals(&mut events), 0);
     }
 
-    /// Tokens that never come: the bind is refused as it was before, once its
-    /// hold has run out, and the tokens that come later reach a bind sent
-    /// again.
+    /// Tokens that never come: a connection's first bind of a side is refused
+    /// as it was before once binds are held no more, which the manager's
+    /// authentication brings forward, and not when its hold has run out: no
+    /// edge gives that answer up, and one up to v0.117.0 never reads the
+    /// refusal. A bind that takes a held one's place is a first bind too. The
+    /// tokens that come later reach a bind sent again.
     #[tokio::test]
-    async fn a_held_bind_is_refused_once_its_hold_runs_out() {
+    async fn a_first_bind_is_held_for_as_long_as_binds_are_held() {
+        let hold = Duration::from_millis(100);
+        let window = Duration::from_millis(600);
+        let id = Uuid::new_v4();
+
+        // The manager is not heard: until the start's bound.
+        let began = Instant::now();
+        let (relay, cert, ctx, mut events) = start_holding(Bounds { hold, before_manager: window, ..bounds(LONG) });
+        let mut edge = Edge::connect(relay, &cert).await;
+        held(&mut edge, id, Ingress, Some("wrong")).await;
+        held(&mut edge, id, Ingress, Some(INGRESS)).await;
+        assert_eq!(down(edge.answer().await), REFUSED);
+        assert!(began.elapsed() >= window, "{:?}", began.elapsed());
+        holds(&ctx, 0).await;
+        assert_eq!(refusals(&mut events), 1);
+        authorize(&ctx, id);
+        edge.bind(id, Ingress, Some(INGRESS)).await;
+
+        // The manager is heard meanwhile: until a while after it.
+        let (relay, cert, ctx, mut events) = start_holding(Bounds { hold, after_manager: window, ..bounds(LONG) });
+        let mut edge = Edge::connect(relay, &cert).await;
+        held(&mut edge, id, Ingress, Some(INGRESS)).await;
+        sleep(hold * 2).await;
+        let authenticated = Instant::now();
+        ctx.router.manager_authenticated();
+        assert_eq!(down(edge.answer().await), REFUSED);
+        assert!(authenticated.elapsed() >= window, "{:?}", authenticated.elapsed());
+        assert_eq!(refusals(&mut events), 1);
+    }
+
+    /// A bind of a side its connection has had answered is held only its hold,
+    /// since an edge from v0.118.0 on gives up on that answer after 15 s: here
+    /// the side's tunnel was deleted, authorization and all, and the edge binds
+    /// it again.
+    #[tokio::test]
+    async fn a_bind_of_a_side_answered_before_is_held_only_its_hold() {
         let hold = Duration::from_millis(300);
         let (relay, cert, ctx, mut events) = start_holding(bounds(hold));
         let id = Uuid::new_v4();
+        authorize(&ctx, id);
         let mut edge = Edge::connect(relay, &cert).await;
+        edge.bind(id, Ingress, Some(INGRESS)).await;
+        ctx.router.revoke_tunnel(&id);
+        let removed = ctx.router.force_remove_tunnel(&id).unwrap();
+        notify_removed(&ctx, removed, id, "a reason").await;
+        assert_eq!(down(edge.notice().await.unwrap()), "a reason");
+
         let began = Instant::now();
         held(&mut edge, id, Ingress, Some(INGRESS)).await;
         assert_eq!(down(edge.answer().await), REFUSED);
         assert!(began.elapsed() >= hold, "{:?}", began.elapsed());
         holds(&ctx, 0).await;
         assert_eq!(refusals(&mut events), 1);
-
-        authorize(&ctx, id);
-        edge.bind(id, Ingress, Some(INGRESS)).await;
     }
 
     /// A held bind is checked against the tokens when they come, as any bind
@@ -2368,19 +2480,21 @@ mod held_bind_tests {
     }
 
     /// A connection holds so many binds, and the relay so many in all; past
-    /// that a bind is refused at once, as before.
+    /// that a bind is refused at once, as before, and reported.
     #[tokio::test]
     async fn only_so_many_binds_are_held() {
-        let (relay, cert, ctx, _events) = start_holding(bounds(LONG));
+        const PER_CONNECTION: usize = crate::bind_hold::MAX_HELD_PER_CONNECTION;
+        let (relay, cert, ctx, mut events) = start_holding(bounds(LONG));
         let mut edge = Edge::connect(relay, &cert).await;
-        for _ in 0..crate::bind_hold::MAX_HELD_PER_CONNECTION {
+        for _ in 0..PER_CONNECTION {
             held(&mut edge, Uuid::new_v4(), Ingress, None).await;
         }
         assert_eq!(edge.ask(Uuid::new_v4(), Ingress, None).await.as_deref(), Some(REFUSED));
+        assert_eq!(no_room(&mut events), [("connection".to_owned(), PER_CONNECTION as u64, 0)]);
         let mut other = Edge::connect(relay, &cert).await;
         held(&mut other, Uuid::new_v4(), Ingress, None).await;
 
-        let (relay, cert, ctx_2, _events) = start_holding(Bounds { held: 2, ..bounds(LONG) });
+        let (relay, cert, ctx_2, mut events) = start_holding(Bounds { held: 2, ..bounds(LONG) });
         let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
         let mut first = Edge::connect(relay, &cert).await;
         let mut second = Edge::connect(relay, &cert).await;
@@ -2388,12 +2502,33 @@ mod held_bind_tests {
         held(&mut first, one, Ingress, Some(INGRESS)).await;
         held(&mut second, two, Ingress, Some(INGRESS)).await;
         assert_eq!(third.ask(Uuid::new_v4(), Ingress, None).await.as_deref(), Some(REFUSED));
+        assert_eq!(no_room(&mut events), [("relay".to_owned(), 2, 0)]);
         authorize(&ctx_2, one);
         let answer = first.answer().await;
         assert!(waiting(&answer, one), "{answer:?}");
         holds(&ctx_2, 1).await;
         held(&mut third, Uuid::new_v4(), Ingress, None).await;
-        assert_eq!(ctx.router.held_binds(), crate::bind_hold::MAX_HELD_PER_CONNECTION + 1);
+        assert_eq!(ctx.router.held_binds(), PER_CONNECTION + 1);
+    }
+
+    /// An address has as many binds held as it may have connections, however
+    /// many of them it holds on each; past that a bind is refused at once, as
+    /// before, and reported.
+    #[tokio::test]
+    async fn an_address_has_only_as_many_binds_held_as_it_may_have_connections() {
+        let (relay, cert, ctx, mut events) = start_relay_capped(true, 3, 100);
+        ctx.router.expect_tokens_from_manager_within(bounds(LONG));
+        let mut two = Edge::connect(relay, &cert).await;
+        let mut one = Edge::connect(relay, &cert).await;
+        let mut none = Edge::connect(relay, &cert).await;
+        held(&mut two, Uuid::new_v4(), Ingress, None).await;
+        held(&mut two, Uuid::new_v4(), Egress, None).await;
+        held(&mut one, Uuid::new_v4(), Ingress, None).await;
+        assert_eq!(none.ask(Uuid::new_v4(), Ingress, None).await.as_deref(), Some(REFUSED));
+        assert_eq!(no_room(&mut events), [("address".to_owned(), 3, 0)]);
+        two.connection.close(0u32.into(), b"");
+        holds(&ctx, 1).await;
+        held(&mut none, Uuid::new_v4(), Ingress, None).await;
     }
 
     /// A held bind counts against the connection's tunnel cap, as a bind does.

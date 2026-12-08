@@ -344,8 +344,12 @@ async fn relay() -> Result<()> {
                 ctx.router.expect_tokens_from_manager();
                 tracing::info!(
                     "require_bind_auth=true — until the manager has sent each tunnel's \
-                     authorization again, a bind of a tunnel without one is held for it, \
-                     for up to {:?}",
+                     authorization again, a bind of a tunnel without one is held for it: \
+                     until {:?} after the relay authenticates with the manager ({:?} after \
+                     its start if it does not), and {:?} at most for a bind of a side its \
+                     connection has had answered",
+                    bilbycast_relay::bind_hold::AFTER_MANAGER,
+                    bilbycast_relay::bind_hold::BEFORE_MANAGER,
                     bilbycast_relay::bind_hold::HOLD
                 );
             }

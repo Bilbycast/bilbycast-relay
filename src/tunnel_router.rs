@@ -13,7 +13,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::bind_hold::{BindHolds, Bounds, HeldBind};
+use crate::bind_hold::{Asker, BindHolds, Bounds, HeldBind, Lasts, NotHeld};
 use crate::protocol::{TunnelDirection, TunnelProtocol};
 use crate::stats::{Counted, DepartedTunnels, TunnelStats, TunnelStatsSnapshot, TunnelTotals};
 
@@ -258,17 +258,18 @@ impl TunnelRouter {
         self.holds.manager_authenticated();
     }
 
-    /// A place for a bind of `tunnel_id` to wait in for the tunnel's tokens,
-    /// rather than be refused: if binds are refused for want of any tokens, the
-    /// tunnel has none, and the manager is still to send this relay what it
-    /// held before it started ([`crate::bind_hold`]). A bind whose token does
-    /// not match those the tunnel has is not held, nor one that any bind of the
-    /// tunnel would be granted.
-    pub fn hold(&self, tunnel_id: Uuid) -> Option<HeldBind> {
+    /// A place for a bind of `tunnel_id` from `asker` to wait in for the
+    /// tunnel's tokens, for as long as `lasts` says, rather than be refused: if
+    /// binds are refused for want of any tokens, the tunnel has none, and the
+    /// manager is still to send this relay what it held before it started
+    /// ([`crate::bind_hold`]). A bind whose token does not match those the
+    /// tunnel has is not held, nor one that any bind of the tunnel would be
+    /// granted.
+    pub fn hold(&self, tunnel_id: Uuid, asker: Asker, lasts: Lasts) -> Result<HeldBind, NotHeld> {
         if !self.require_bind_auth || self.authorized_tokens.contains_key(&tunnel_id) {
-            return None;
+            return Err(NotHeld::NotNow);
         }
-        self.holds.hold(tunnel_id)
+        self.holds.hold(tunnel_id, asker, lasts)
     }
 
     /// Wait until the tunnel `held` is held for has its tokens, or `held` has
