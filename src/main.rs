@@ -68,8 +68,13 @@ struct Cli {
     no_udp_relay: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Not `#[tokio::main]`, whose runtime waits without limit for a blocking task
+/// in flight as the process exits ([`shutdown::run`]).
+fn main() -> Result<()> {
+    shutdown::run(relay())
+}
+
+async fn relay() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -140,7 +145,7 @@ async fn main() -> Result<()> {
     tracing::info!("bilbycast-relay v{}", env!("CARGO_PKG_VERSION"));
 
     // From here SIGTERM (systemd's stop) and SIGINT run the shutdown at the end
-    // of `main` rather than kill the relay where it stands.
+    // of this function rather than kill the relay where it stands.
     let asked_to_stop = shutdown::listen().context("cannot listen for SIGTERM / SIGINT")?;
     // What every server below hears when the relay stops.
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
@@ -433,12 +438,13 @@ async fn main() -> Result<()> {
     }
 
     // Stop, whatever ended the relay: every edge's QUIC connection is closed
-    // with `CLOSE_SHUTTING_DOWN`, so that the edge connects again at once —
-    // to the tunnel's other relay first, if it has one — and the REST API
-    // answers what it has been asked. Bounded by `shutdown::GRACE`, well
-    // inside the unit's `TimeoutStopSec`. The native-UDP plane needs nothing:
-    // an edge's next Register is refused while the relay is down, which
-    // brings the ones after it forward.
+    // with `CLOSE_SHUTTING_DOWN`, so that the edge connects again — to the
+    // tunnel's other relay at once, if it has one, or to this one a second
+    // later — and the REST API answers what it has been asked. Bounded by
+    // `shutdown::GRACE`, well inside the unit's `TimeoutStopSec`, and the
+    // runtime after it by `shutdown::RUNTIME_GRACE`. The native-UDP plane
+    // needs nothing: an edge's next Register is refused while the relay is
+    // down, which brings the ones after it forward.
     stop.send_replace(true);
     let stopped = async {
         if !quic_handle.is_finished() {

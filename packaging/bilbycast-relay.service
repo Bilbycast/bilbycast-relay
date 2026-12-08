@@ -23,9 +23,10 @@ StartLimitInterval=300
 StartLimitBurst=10
 
 # On SIGTERM the relay closes every edge's QUIC connection, saying it is
-# shutting down, so edges connect again at once (to a tunnel's other relay
-# first) rather than at their 25 s idle timeout, and exits within 2 s.
-# Relays up to v0.21.0 were killed by it with every connection open.
+# shutting down, so edges connect again within a second (to a tunnel's other
+# relay at once) rather than at their 25 s idle timeout, and exits within 2 s
+# as a rule and 4 s at most. Relays up to v0.21.0 were killed by it with
+# every connection open.
 KillSignal=SIGTERM
 TimeoutStopSec=10
 

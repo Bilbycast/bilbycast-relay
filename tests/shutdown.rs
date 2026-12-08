@@ -93,14 +93,13 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    /// The process's exit, within `within`.
-    fn exits(&mut self, within: Duration) -> std::process::ExitStatus {
-        let until = Instant::now() + within;
+    /// The process's exit, by `until`.
+    fn exits_by(&mut self, until: Instant) -> std::process::ExitStatus {
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 return status;
             }
-            assert!(Instant::now() < until, "the relay did not exit within {within:?}");
+            assert!(Instant::now() < until, "the relay did not exit in time");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -122,21 +121,25 @@ async fn sigterm_closes_every_edge_connection_and_exits_0() {
     );
 
     // The relay listens for a stop before it binds anything, so an edge that
-    // reaches it is one whose relay hears SIGTERM.
-    let endpoint = edge();
+    // reaches it is one whose relay hears SIGTERM. One dial, which quinn sends
+    // again until the relay is there: a dial given up would be left on the relay
+    // half made, which it waits on at its stop for up to `GRACE`.
     let until = Instant::now() + Duration::from_secs(20);
-    let conn = loop {
+    while std::net::TcpStream::connect(api).is_err() {
         if let Some(status) = relay.0.try_wait().unwrap() {
             panic!("the relay did not start: {status}");
         }
-        let attempt = endpoint.connect(quic, "relay").unwrap();
-        if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_millis(500), attempt).await {
-            break conn;
-        }
         assert!(Instant::now() < until, "the relay did not listen");
-    };
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let endpoint = edge();
+    let conn = tokio::time::timeout(Duration::from_secs(20), endpoint.connect(quic, "relay").unwrap())
+        .await
+        .expect("the relay did not answer")
+        .unwrap();
 
     let pid = relay.0.id().to_string();
+    let killed = Instant::now();
     assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
     let why = tokio::time::timeout(Duration::from_secs(5), conn.closed())
         .await
@@ -148,8 +151,9 @@ async fn sigterm_closes_every_edge_connection_and_exits_0() {
         }
         other => panic!("{other:?}"),
     }
-    let status = tokio::task::spawn_blocking(move || relay.exits(Duration::from_secs(10)))
-        .await
-        .unwrap();
+    // Within the grace, and well within it with nothing half made: the closed
+    // connection is drained in a few round trips.
+    let by = killed + bilbycast_relay::shutdown::GRACE + Duration::from_millis(1500);
+    let status = tokio::task::spawn_blocking(move || relay.exits_by(by)).await.unwrap();
     assert!(status.success(), "{status}");
 }

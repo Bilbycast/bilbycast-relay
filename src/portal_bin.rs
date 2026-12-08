@@ -30,8 +30,13 @@ struct Args {
     listen: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Not `#[tokio::main]`, whose runtime waits without limit for a blocking task
+/// in flight as the process exits ([`bilbycast_relay::shutdown::run`]).
+fn main() -> anyhow::Result<()> {
+    bilbycast_relay::shutdown::run(portal())
+}
+
+async fn portal() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

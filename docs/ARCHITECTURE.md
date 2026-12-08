@@ -412,7 +412,13 @@ every edge's QUIC connection itself, with the application close code
 moment, the REST API answers what it has been asked, and the process exits 0
 once quinn is done with the closed connections, or after `shutdown::GRACE`
 (2 s; a request still open is given one more second at most), well inside the
-unit's `TimeoutStopSec=10`. Whatever else ends the relay
+unit's `TimeoutStopSec=10`. quinn holds a closed connection for three probe
+timeouts, so a stop takes a few round trips, and the whole 2 s when an edge
+was mid-handshake at the stop. The runtime is then given one more second at
+most (`shutdown::RUNTIME_GRACE`, through `shutdown::run`, which `main` runs
+on instead of `#[tokio::main]`): tokio's own runtime drop waits without limit
+for a blocking task in flight, such as a DNS lookup of the manager's address
+or an origin file operation. Whatever else ends the relay
 (the QUIC server, the REST API or the manager link) goes through the same
 close. The sessions it closes raise nothing — no `Edge disconnected`, no
 `Tunnel down: edge disconnected`, no `peer disconnected` to a peer whose own
@@ -425,12 +431,29 @@ gone either, and every QUIC tunnel through it stayed down until the edges' 25 s
 idle timeout — a two-relay tunnel moved to its other relay only then.
 
 What an edge does with the close is the edge's: one after v0.118.0 connects
-again at once, and on a tunnel with two relays to the other one first
-(`bilbycast-edge/docs/configuration-guide.md` § Redundant Relay Failover). An
-older edge takes it as any other close and connects again about a second
-later, to this relay first. The code is not a message: `TUNNEL_PROTOCOL_VERSION`
-stays 2. An edge after v0.118.0 closes its own connections with the same code as
-it stops, which the relay treats as any other edge leaving.
+to a tunnel's other relay at once, or, with one relay, to this one after its
+usual second, and for 15 s takes this relay refusing it as its restart rather
+than an alarm (`bilbycast-edge/docs/configuration-guide.md` § Redundant Relay
+Failover). An older edge takes it as any other close and connects again about a
+second later, to this relay first. The code is not a message:
+`TUNNEL_PROTOCOL_VERSION` stays 2. An edge after v0.118.0 closes its own
+connections with the same code as it stops, which the relay treats as any other
+edge leaving.
+
+Edges back within a second or two meet the window of § Tokens That Come After
+the Binds. Under `require_bind_auth: true` the restarted relay holds no bind
+token until the manager has sent each tunnel's `authorize_tunnel` again, which
+it does one tunnel at a time, waiting for each ack, once the relay's link to it
+is up — and the relay's QUIC listener is up before that link has even dialled.
+An edge that binds first is answered `TunnelDown { reason: "bind authentication
+failed" }`, and the relay raises a Warning `Tunnel bind rejected: invalid token`
+for each such bind. An edge after v0.118.0 raises a Warning (`Tunnel bind
+refused by a relay that has just restarted`) once and binds again every second
+until its token is back; an older one raises a Critical `Tunnel bind rejected by
+relay` and tries again after its doubling wait (1, 2, 4 s and on). Either way
+the tunnel is up within seconds of its token. Up to v0.21.0 the edges' 25 s idle
+timeout hid the window on a quick restart: they were rarely back before the
+tokens.
 
 The native plain-UDP plane needs nothing: it holds no connection to close. An
 edge's next `Register` to a stopped relay is refused (ICMP port unreachable),
@@ -447,9 +470,9 @@ The bilbycast-portal binary stops on SIGTERM and SIGINT too: it stops taking
 connections and answers the requests in flight for up to the same 2 s (up to
 v0.21.0 SIGTERM killed it mid-request).
 
-Pinned by `server::shutdown_tests`, `shutdown::tests`, `tests/shutdown.rs` (the
-relay binary, sent SIGTERM) and `sigterm_stops_the_portal_cleanly` in
-`tests/portal.rs`.
+Pinned by `server::shutdown_tests`, `shutdown::tests`, `shutdown::run_tests`,
+`tests/shutdown.rs` (the relay binary, sent SIGTERM, exits within `GRACE` and
+1.5 s) and `sigterm_stops_the_portal_cleanly` in `tests/portal.rs`.
 
 ## The Per-Connection Cap
 
