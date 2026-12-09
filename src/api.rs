@@ -120,12 +120,14 @@ pub fn create_router(state: Arc<ApiState>) -> Router {
     // /health is always public
     let public = Router::new().route("/health", get(health));
 
-    // Every route that names a tunnel or an edge.
+    // Every route that names a tunnel or an edge. A route layer, not a layer:
+    // `layer` would wrap this router's fallback too, which the merges below
+    // make the whole API's, and refuse every unknown path as a listing.
     let listings = Router::new()
         .route("/api/v1/tunnels", get(list_tunnels))
         .route("/api/v1/udp-sessions", get(list_udp_sessions))
         .route("/api/v1/edges", get(list_edges))
-        .layer(middleware::from_fn(listings_need_full_sight));
+        .route_layer(middleware::from_fn(listings_need_full_sight));
 
     // All other routes require auth (if api_token is configured)
     let authenticated = Router::new()
@@ -835,6 +837,11 @@ mod tests {
         assert!(metrics.contains("\nbilbycast_relay_tunnels_total 1\n"), "{metrics}");
         assert!(metrics.contains("\nbilbycast_relay_udp_sessions_total 1\n"), "{metrics}");
         assert!(!metrics.contains("bilbycast_relay_tunnel_bytes_ingress"), "{metrics}");
+        // A path the API does not have is not found, not a refused listing.
+        for path in ["/", "/api/v1/tunnel", "/api/v1/stats/"] {
+            let (status, body) = ask(api, "GET", path, headers).await;
+            assert_eq!(status, 404, "{path}: {body}");
+        }
     }
 
     /// Without an `api_token` the listings answer a caller on the relay's host
