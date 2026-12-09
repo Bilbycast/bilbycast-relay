@@ -101,7 +101,7 @@ All fields are optional. Defaults are used for any omitted field.
   "public_udp_addr": "relay.example.com:4434",
   "tls_cert_path": "/path/to/cert.pem",
   "tls_key_path": "/path/to/key.pem",
-  "api_token": "a-random-token-32-to-128-chars",
+  "api_token": "<api-token>",
   "require_bind_auth": false,
   "max_connections_per_ip": 64,
   "max_tunnels_per_connection": 100,
@@ -117,6 +117,8 @@ All fields are optional. Defaults are used for any omitted field.
   }
 }
 ```
+
+A `<…>` value is a placeholder to replace. `od -An -N32 -tx1 /dev/urandom | tr -d ' \n'` makes an `api_token` (64 hex characters; the relay takes 32-128). The relay refuses the placeholder itself at startup (`api_token must be 32-128 characters`), so a copied example never runs with a token this page publishes, which would let anyone who has read it list tunnels and tear them down.
 
 | Field | Default | Description |
 |-------|---------|-------------|
