@@ -1406,6 +1406,27 @@ mod tests {
         assert_eq!(c.api_addrs_beyond_loopback(), ["0.0.0.0:4480"]);
     }
 
+    /// The example the release tarball ships names only fields the relay
+    /// reads, each read as written: the relay ignores a field it does not
+    /// know, so a stale name would look configured and do nothing. And the
+    /// only thing between it and a running relay is its `api_token`
+    /// placeholder, which the relay refuses on purpose, as the README's.
+    #[test]
+    fn the_shipped_example_names_real_fields_and_only_wants_a_token() {
+        let text = include_str!("../relay-config.example.json");
+        let written: serde_json::Value = serde_json::from_str(text).expect("example is not JSON");
+        let mut c: RelayConfig = serde_json::from_str(text).expect("example does not parse");
+        let read = serde_json::to_value(&c).unwrap();
+        for (field, value) in written.as_object().expect("example is not an object") {
+            assert_eq!(read.get(field), Some(value), "{field} is not read as written");
+        }
+
+        let refused = c.validate().unwrap_err().to_string();
+        assert!(refused.contains("api_token"), "{refused}");
+        c.api_token = Some("0123456789abcdef".repeat(4));
+        c.validate().expect("the example with a token");
+    }
+
     /// The free-space floor is bounded like every other distribution knob:
     /// `0` is the documented way to switch it off, but a non-zero value too
     /// small to cover a segment would read as configured while guarding
