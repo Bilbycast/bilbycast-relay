@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the portal blocks of install-relay.sh and upgrade-relay.sh against a
-# staged tarball, without touching the machine.
+# staged tarball, and their api_token blocks, without touching the machine.
 #
 # The scripts are 400+ lines of download-and-verify that cannot run outside a
 # release, so this extracts the portal blocks' *decisions* and runs them: does
@@ -261,6 +261,46 @@ check "the upgrade refreshes the unit after the swap and before the start" \
      && [ "$call" -lt "$start" ] && echo yes || echo no)" "yes"
 check "a rollback puts the old unit back" \
   "$(grep -c 'mv -Tf "${PORTAL_UNIT_PREV}" "${SYSTEMD_UNIT_DIR}/${PORTAL_UNIT_NAME}.service"' upgrade-relay.sh)" "1"
+
+echo
+echo "== install: a new relay.json gets an api_token, given or generated =="
+# Lifted out of install-relay.sh at run time, like the blocks above.
+TOKENGEN="$(awk '/^# >>> api-token-default/,/^# <<< api-token-default/' install-relay.sh)"
+[ -n "$TOKENGEN" ] || bad "install-relay.sh has no api-token-default block to lift"
+gen() { bash -c "set -euo pipefail; ${TOKENGEN}
+new_api_token"; }
+t1=$(gen); t2=$(gen)
+check "a generated token is 64 lowercase hex characters, inside the relay's 32-128" \
+  "$([[ "$t1" =~ ^[0-9a-f]{64}$ ]] && echo yes || echo no)" "yes"
+check "and a fresh one each time" "$([ "$t1" != "$t2" ] && echo yes || echo no)" "yes"
+check "the config the installer writes always carries api_token" \
+  "$(grep -c "^    JQ_FILTER='{ quic_addr: \$quic, api_addr: \$api, api_token: \$token }'\$" install-relay.sh)" "1"
+check "a token is generated only when --api-token gave none" \
+  "$(grep -c '^    if \[\[ -z "${API_TOKEN}" \]\]; then$' install-relay.sh)" "1"
+
+echo
+echo "== upgrade: a relay.json without an api_token is pointed out, and left as it is =="
+REMIND="$(awk '/^# >>> api-token-reminder/,/^# <<< api-token-reminder/' upgrade-relay.sh)"
+[ -n "$REMIND" ] || bad "upgrade-relay.sh has no api-token-reminder block to lift"
+remind() {  # $1 = the relay.json to read
+  bash -c "${REMIND}
+remind_api_token \"\$1\" bilbycast-relay" _ "$1" 2>&1
+}
+RJ="$WORK/relay.json"
+printf '{"quic_addr":"0.0.0.0:4433"}\n' > "$RJ"; cp "$RJ" "$WORK/relay.before"
+check "no api_token: reminded" "$(remind "$RJ" | grep -c 'has no api_token')" "1"
+check "and the file is not rewritten" "$(cmp -s "$RJ" "$WORK/relay.before" && echo yes || echo no)" "yes"
+printf '{"api_token":null}\n' > "$RJ"
+check "a null api_token: reminded" "$(remind "$RJ" | grep -c 'has no api_token')" "1"
+printf '{"api_token":""}\n' > "$RJ"
+check "an empty api_token: reminded" "$(remind "$RJ" | grep -c 'has no api_token')" "1"
+printf '{"api_token":"%s"}\n' "$t1" > "$RJ"
+check "an api_token: nothing said" "$(remind "$RJ")" ""
+printf 'not json\n' > "$RJ"
+check "an unreadable relay.json: nothing said, nothing failed" "$(remind "$RJ"; echo "rc=$?")" "rc=0"
+check "the command it suggests makes a token the relay takes" \
+  "$(cmd=$(remind "$WORK/relay.before" | sed -n 's/^ *\(od -An .*\)$/\1/p'); t=$(bash -c "$cmd")
+     [[ "$t" =~ ^[0-9a-f]{64}$ ]] && echo yes || echo no)" "yes"
 
 echo "-- $PASS passed, $FAIL failed --"
 [ "$FAIL" -eq 0 ]

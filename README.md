@@ -32,6 +32,8 @@ curl -fsSL https://github.com/Bilbycast/bilbycast-relay/releases/latest/download
       [--require-bind-auth]
 ```
 
+Without `--api-token` the installer generates one (64 random hex characters), writes it to `/etc/bilbycast/relay.json` as `api_token` and says so; read it back with `sudo jq -r .api_token /etc/bilbycast/relay.json`. Every REST route but `/health` wants it (see [REST API](#rest-api)).
+
 Service controls after install:
 
 ```bash
@@ -128,7 +130,7 @@ All fields are optional. Defaults are used for any omitted field.
 | `public_udp_addr` | (none — manager falls back to `public_quic_addr`'s host + the UDP port) | Publicly-reachable address remote edges dial for the native SRT/RIST path. Advertised to the manager. Unspecified addresses are rejected |
 | `tls_cert_path` | (auto-generated) | Path to TLS certificate PEM. Self-signed cert generated if absent |
 | `tls_key_path` | (auto-generated) | Path to TLS private key PEM |
-| `api_token` | (none — API open) | Bearer token for REST API auth (32-128 chars). If set, all endpoints except `/health` require `Authorization: Bearer <token>` |
+| `api_token` | (none; `install-relay.sh` generates one) | Bearer token for REST API auth (32-128 chars). If set, all endpoints except `/health` require `Authorization: Bearer <token>`. Without it a caller on the relay's own host reads every route but the DELETEs, and any other caller only what names no tunnel and no edge — see [REST API](#rest-api) |
 | `require_bind_auth` | `false` | Reject binds from edges without a manager-registered HMAC token, on **both** planes — QUIC `TunnelBind` *and* native-UDP `Register`. Recommended `true` for production, but only on a relay driven by a manager that pushes bind secrets: strict mode fails closed for every tunnel with no pushed `authorize_tunnel` entry, so on a manager-less relay it refuses every bind and takes the relay off air. On the native plane the permissive default is worse than on QUIC — an unauthenticated `Register` for an unauthorized tunnel can **move** a slot and redirect live media to the sender (media hijack), not merely join a tunnel |
 | `max_connections_per_ip` | `64` | DoS mitigation: max simultaneous QUIC connections per source IP. Excess connections are dropped at handshake. An edge after v0.117.0 can have one for each QUIC tunnel that names this relay, as primary or backup: size it for those that come from one address. The same number caps the native-UDP sessions one IP may create (`server.rs`, `UdpSessionRouter::new`), a `Register` past it is dropped (`relay_dos_suspect`), and an edge after v0.117.0 holds a native session on both of a tunnel's relays while it searches for its peer or stands by on the primary: count native tunnels and relayed bond legs that name this relay, as primary or backup, too. With `require_bind_auth: true` it is also how many binds one IP may have held while a restarted relay waits for its manager to send their tunnels' authorizations again (`docs/ARCHITECTURE.md`, "Binds Held for Their Tokens"); one past it is refused at once, as without the hold (`relay_dos_suspect`) |
 | `max_tunnels_per_connection` | `100` | DoS mitigation: max tunnel sides one connection may have bound at a time. Excess `TunnelBind` messages are rejected |
@@ -225,22 +227,28 @@ sudo ./packaging/upgrade-relay.sh --dry-run             # download + verify only
 sudo ./packaging/upgrade-relay.sh --target-version 0.8.0   # pin to a specific release tag
 ```
 
-The opaque forwarder is stateless — a restart drops connected edges, which all reconnect automatically. For zero-disruption upgrades, run multiple relay instances behind a load balancer and roll them through one at a time. A **distribution** relay carries state across the restart: point it at the same `origin_storage_dir` and startup adopts the DVR window already on disk instead of rebuilding it — a fresh or moved directory costs the whole window (see [`docs/distribution.md`](docs/distribution.md) § "A restart keeps the window"). Pass `--help` for every flag.
+It writes nothing to `relay.json`; when that file has no `api_token` it says so once the new binary is healthy, with a command that makes one. The opaque forwarder is stateless — a restart drops connected edges, which all reconnect automatically. For zero-disruption upgrades, run multiple relay instances behind a load balancer and roll them through one at a time. A **distribution** relay carries state across the restart: point it at the same `origin_storage_dir` and startup adopts the DVR window already on disk instead of rebuilding it — a fresh or moved directory costs the whole window (see [`docs/distribution.md`](docs/distribution.md) § "A restart keeps the window"). Pass `--help` for every flag.
 
 ## REST API
 
 | Endpoint | Auth | Description |
 |----------|------|-------------|
 | `GET /health` | Public | Health check (always unauthenticated). Includes `udp_sessions_total` / `udp_sessions_active` for the native SRT/RIST plane — `udp_sessions_active` counts the sessions whose two sides have both been heard (a `Register` or media) in the last 16 s and are not both standing by, so a tunnel whose edges moved to its other relay, or that only stands by here, is not counted (up to v0.20.0 it counted every session with both sides latched) — plus a `manager` object (`connected`, `disconnected_secs`, `reconnecting`) when a manager is configured — the only unauthenticated way to alert on a lost manager link. `distribution` reads `"running"` or `"stopped"` on a relay that runs (or ran) the viewer-distribution subsystem, and `udp_relay` reads `"stopped"` once the native-UDP plane has stopped: either one stopping leaves the relay forwarding and `status` at `"ok"`, so alert on these fields, not on the status code. The reason is in the log and the manager's Critical event, not here |
-| `GET /metrics` | Token | Prometheus metrics. The relay-wide byte, stream and datagram counters only grow while the relay runs ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) § Relay-Wide Counters; up to v0.20.0 they fell when a tunnel went). Includes `bilbycast_relay_manager_connected` (gauge, 1 = link up, 0 = down) and `bilbycast_relay_manager_disconnected_seconds` (gauge, 0 while connected), both emitted only when a manager is configured |
-| `GET /api/v1/tunnels` | Token | List active QUIC tunnels |
+| `GET /metrics` | Token | Prometheus metrics. The relay-wide byte, stream and datagram counters only grow while the relay runs ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) § Relay-Wide Counters; up to v0.20.0 they fell when a tunnel went). Includes `bilbycast_relay_manager_connected` (gauge, 1 = link up, 0 = down) and `bilbycast_relay_manager_disconnected_seconds` (gauge, 0 while connected), both emitted only when a manager is configured. The per-tunnel series (`bilbycast_relay_tunnel_*`, labelled `tunnel_id`) are left out for a caller off the relay's host when no `api_token` is set |
+| `GET /api/v1/tunnels` | Token, or on the host | List active QUIC tunnels, with each edge's post-NAT address |
 | `DELETE /api/v1/tunnels/{id}` | Token (required) | Administrative teardown of a QUIC tunnel when the manager is unavailable. **Fail-closed**: returns `403` unless `api_token` is set |
-| `GET /api/v1/udp-sessions` | Token | List native SRT/RIST plain-UDP relay sessions. `status` goes by which sides have been heard in the last 16 s: `active`, `standby` (both heard, both edges standing by here while their media goes through the tunnel's other relay), `waiting_ingress` / `waiting_egress` (only the side not named heard), `empty` (neither) |
+| `GET /api/v1/udp-sessions` | Token, or on the host | List native SRT/RIST plain-UDP relay sessions, with each edge's post-NAT address. `status` goes by which sides have been heard in the last 16 s: `active`, `standby` (both heard, both edges standing by here while their media goes through the tunnel's other relay), `waiting_ingress` / `waiting_egress` (only the side not named heard), `empty` (neither) |
 | `DELETE /api/v1/udp-sessions/{id}` | Token (required) | Administrative teardown of a native-UDP session. **Fail-closed** (same as the tunnel DELETE) |
-| `GET /api/v1/edges` | Token | List connected edges |
+| `GET /api/v1/edges` | Token, or on the host | List connected edges and their addresses |
 | `GET /api/v1/stats` | Token | Bandwidth, the QUIC tunnels' relay-wide counters, peaks, uptime |
 
-"Token" auth means `Authorization: Bearer <api_token>` is required when `api_token` is configured. If no `api_token` is set, the read-only GETs are open, but the destructive `DELETE` routes refuse to run (return `403`) — a destructive route must never be reachable unauthenticated.
+"Token" auth means `Authorization: Bearer <api_token>` is required when `api_token` is configured (`401` without it), from any caller, on the relay's host too. "Token, or on the host" is the same when `api_token` is configured; the difference is what happens without one. If no `api_token` is set:
+
+- A caller **on the relay's host** — a loopback peer (`127.0.0.0/8`, `::1`) whose request carries none of `Forwarded`, `X-Forwarded-For` or `X-Real-IP` — reads every `GET`.
+- **Any other caller** gets only what names no tunnel and no edge: `/health`, `/api/v1/stats`, and `/metrics` without its per-tunnel series. The three listings ("Token, or on the host") refuse it with `403`, because a tunnel id is what a bind or a native-UDP `Register` names and an edge's address is where its media goes. Up to v0.21.0 they answered anyone who reached the port.
+- The destructive `DELETE` routes refuse to run (`403`) wherever the caller is — a destructive route must never be reachable unauthenticated.
+
+A reverse proxy on the relay's host connects from loopback for every caller it serves: one that sets a forwarding header is not taken for a local caller, but one that sets none makes everyone it serves local, so put an `api_token` on a relay behind one. A relay with no `api_token` whose API listens beyond loopback (the default `0.0.0.0:4480` / `[::]:4480`) says so at startup in a warning and a Warning `relay_api_token_unset` event ([`docs/events-and-alarms.md`](docs/events-and-alarms.md)). The manager reads none of these routes — it gets the same data over its own link — so a managed relay loses nothing by having one.
 
 ## Security
 
@@ -248,7 +256,7 @@ The opaque forwarder is stateless — a restart drops connected edges, which all
 |-------|-----------|
 | Transport | TLS 1.3 via QUIC (all edge-relay traffic encrypted) |
 | End-to-end | ChaCha20-Poly1305 between edges (relay sees only ciphertext) |
-| REST API | Optional Bearer token authentication |
+| REST API | Bearer token (`api_token`, generated by the installer); without one, tunnel ids and edge addresses only on the relay's own host |
 | Tunnel binding | Optional per-tunnel HMAC-SHA256 bind tokens (managed via manager). Only a connection that has bound a side of a QUIC tunnel can send into it |
 | Distribution tokens | Short-lived HMAC tokens verified with this relay's own key, which the manager generates per relay — a token minted for one relay does not verify on another. During the manager's move to per-relay keys the old installation-wide key is also accepted until a deadline (`previous_token_secret` / `previous_token_until`), and every use of it is reported (`legacy_token_accepted`, `distribution.legacy_tokens`) |
 | Config read-back | The manager's `get_config` shows every credential the relay holds (API token, registration token, node secret, distribution token keys, cascade upstream tokens, and a credential carried in a manager or cascade URL) as `***REDACTED***` |

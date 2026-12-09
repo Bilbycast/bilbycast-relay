@@ -641,6 +641,29 @@ echo "Starting ${SERVICE_NAME}…"
 systemctl reset-failed "${SERVICE_NAME}" 2>/dev/null || true
 systemctl start "${SERVICE_NAME}"
 
+# >>> api-token-reminder (lifted verbatim by test-portal-install.sh — keep
+# it self-contained: it may use only its arguments)
+#
+# A relay with no api_token names no tunnel and no edge on its REST API to a
+# caller off its host. Up to v0.21.0 it named them to anyone, and before
+# install-relay.sh generated a token no install set one unless asked, so an
+# upgraded relay is the one likely to have none. The config is the
+# operator's: this says so after the upgrade and writes nothing. Report, never
+# block — a relay.json jq cannot read says nothing here.
+remind_api_token() {  # $1 = relay.json, $2 = the service
+    if jq -e '(.api_token // "") == ""' "$1" > /dev/null 2>&1; then
+        echo
+        echo "  $1 has no api_token. The REST API's tunnel, native-UDP session"
+        echo "  and edge listings now answer only on this host, and /metrics leaves"
+        echo "  out its per-tunnel series for any other caller. To read them from"
+        echo "  elsewhere, add an api_token of 32-128 characters to $1 —"
+        echo "      od -An -N32 -tx1 /dev/urandom | tr -d ' \\n'"
+        echo "  makes one — then: systemctl restart $2"
+        echo "  Send it as 'Authorization: Bearer <token>' to every route but /health."
+    fi
+}
+# <<< api-token-reminder
+
 # ── Health check + auto-rollback ──────────────────────────────────────
 # The portal comes back after the relay, and only if the relay stays up: it
 # reads nothing from the relay, but bringing it up beside a relay that is about
@@ -713,6 +736,7 @@ if [[ "${HEALTHY}" -eq 1 ]]; then
         echo "         running; the relay keeps retrying the bind. The reason is in:" >&2
         echo "         journalctl -u ${SERVICE_NAME} -e | grep 'plane stopped:'" >&2
     fi
+    remind_api_token /etc/bilbycast/relay.json "${SERVICE_NAME}"
     echo
     echo "── Upgrade complete ──"
     echo "  ${CURRENT_VERSION}  →  ${NEW_RUNNING}"

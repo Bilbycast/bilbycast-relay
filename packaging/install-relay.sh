@@ -37,7 +37,8 @@
 #      (matches `upgrade-relay.sh`'s in-place swap design — single
 #      file, no versions/ symlink).
 #   7. Writes `/etc/bilbycast/relay.json`. Manager wiring + api_token
-#      + require_bind_auth are filled in from CLI flags.
+#      + require_bind_auth are filled in from CLI flags; without
+#      --api-token a random api_token is generated and written there.
 #   8. Installs the systemd unit, runs `systemctl daemon-reload` and
 #      `systemctl enable --now`.
 #   9. Polls the local relay /health endpoint for ~30 s waiting for
@@ -81,8 +82,9 @@ Options:
   --registration-token <tok>   One-shot registration token from the
                                manager UI. Required if --manager is set.
   --api-token <tok>            Bearer token for REST API auth
-                               (32-128 chars). Without this every
-                               endpoint except /health is public.
+                               (32-128 chars). Without it one is
+                               generated (64 random hex characters)
+                               and written to relay.json as api_token.
   --require-bind-auth          Reject TunnelBind without a pre-authorised
                                HMAC token. Recommended for production.
   --quic-addr <addr>           QUIC listen address (default ${QUIC_ADDR})
@@ -423,17 +425,37 @@ chown -R bilbycast-relay:bilbycast-relay "${INSTALL_ROOT}" "${DATA_ROOT}"
 # ── Initial config ────────────────────────────────────────────────────
 CONFIG_FILE="${CONFIG_DIR}/relay.json"
 
+# >>> api-token-default (lifted verbatim by test-portal-install.sh — keep
+# this block self-contained, and keep the markers)
+#
+# The api_token a new relay.json gets when --api-token is not given: 32
+# random bytes as 64 hex characters, inside the relay's 32-128 bound. Without
+# one the REST API names no tunnel and no edge to a caller off this host, but
+# with one an operator can read them from anywhere.
+new_api_token() {
+    local token
+    token="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+    if [[ ! "${token}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Could not read 32 random bytes from /dev/urandom for the api_token." >&2
+        return 1
+    fi
+    printf '%s\n' "${token}"
+}
+# <<< api-token-default
+
+API_TOKEN_GENERATED=0
 if [[ "${UPGRADE_INSTALLER}" -eq 0 || ! -f "${CONFIG_FILE}" ]]; then
+    if [[ -z "${API_TOKEN}" ]]; then
+        API_TOKEN="$(new_api_token)"
+        API_TOKEN_GENERATED=1
+    fi
+
     # Build the JSON with jq so optional sections compose cleanly and
     # values get escaped instead of string-concatenated. The relay
     # itself ignores unknown fields and uses defaults for omitted ones.
-    JQ_FILTER='{ quic_addr: $quic, api_addr: $api }'
-    JQ_ARGS=(--arg quic "${QUIC_ADDR}" --arg api "${API_ADDR}")
+    JQ_FILTER='{ quic_addr: $quic, api_addr: $api, api_token: $token }'
+    JQ_ARGS=(--arg quic "${QUIC_ADDR}" --arg api "${API_ADDR}" --arg token "${API_TOKEN}")
 
-    if [[ -n "${API_TOKEN}" ]]; then
-        JQ_FILTER+=' + { api_token: $token }'
-        JQ_ARGS+=(--arg token "${API_TOKEN}")
-    fi
     if [[ "${REQUIRE_BIND_AUTH}" -eq 1 ]]; then
         JQ_FILTER+=' + { require_bind_auth: true }'
     fi
@@ -446,9 +468,15 @@ if [[ "${UPGRADE_INSTALLER}" -eq 0 || ! -f "${CONFIG_FILE}" ]]; then
     mv -f "${CONFIG_FILE}.tmp" "${CONFIG_FILE}"
     chown bilbycast-relay:bilbycast-relay "${CONFIG_FILE}"
     # 0640 so root can read but non-service users can't — the file holds
-    # the registration token on first boot and the persisted node_secret
-    # afterwards.
+    # the api_token, the registration token on first boot and the persisted
+    # node_secret afterwards.
     chmod 0640 "${CONFIG_FILE}"
+
+    if [[ "${API_TOKEN_GENERATED}" -eq 1 ]]; then
+        echo "Generated an api_token for the REST API and wrote it to ${CONFIG_FILE}."
+        echo "  Read it with: sudo jq -r .api_token ${CONFIG_FILE}"
+        echo "  Every route but /health wants it as 'Authorization: Bearer <token>'."
+    fi
 fi
 
 # ── Install systemd unit ──────────────────────────────────────────────
@@ -570,6 +598,9 @@ for _ in $(seq 1 30); do
             echo "Logs : journalctl -u bilbycast-relay -f"
             echo "Cfg  : ${CONFIG_FILE}"
             echo "Env  : ${ENV_FILE}"
+            if [[ "${API_TOKEN_GENERATED}" -eq 1 ]]; then
+                echo "API  : token generated, in ${CONFIG_FILE} (sudo jq -r .api_token ${CONFIG_FILE})"
+            fi
             exit 0
         fi
     fi

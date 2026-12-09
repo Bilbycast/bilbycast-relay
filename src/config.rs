@@ -129,7 +129,9 @@ pub struct RelayConfig {
 
     /// Optional Bearer token for REST API authentication.
     /// If set, all API endpoints (except /health) require `Authorization: Bearer <token>`.
-    /// Must be 32-128 characters. If absent, the API is open (backwards compatible).
+    /// Must be 32-128 characters. If absent, a caller on the relay's own host
+    /// reads every route but the DELETEs, and any other caller only what names
+    /// no tunnel and no edge (`api.rs`). The packaged installer generates one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token: Option<String>,
 
@@ -1001,6 +1003,16 @@ impl RelayConfig {
         }
     }
 
+    /// The REST API addresses that are not loopback: where callers off the
+    /// relay's host reach it. One that does not parse is counted among them;
+    /// the listener refuses it at startup anyway.
+    pub fn api_addrs_beyond_loopback(&self) -> Vec<String> {
+        self.effective_api_addrs()
+            .into_iter()
+            .filter(|raw| !raw.parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback()))
+            .collect()
+    }
+
     /// Resolve the effective plain-UDP relay bind addresses. Falls back to
     /// the dual-stack `:4434` default when [`udp_relay_addrs`] is unset or
     /// empty. Only meaningful when [`udp_relay_enabled`] is true.
@@ -1368,6 +1380,30 @@ mod tests {
         .expect("parses");
         assert!(c.udp_relay_enabled, "omitted field defaults to true");
         assert!(c.native_plane_accepts_unauthenticated());
+    }
+
+    /// The REST API's reach beyond the host, which the startup warning names:
+    /// the wildcards and a specific interface count, loopback does not, and
+    /// the legacy single address answers when there is no list.
+    #[test]
+    fn api_addrs_beyond_loopback_leaves_out_loopback() {
+        let shipped = RelayConfig::default();
+        assert_eq!(shipped.api_addrs_beyond_loopback(), ["0.0.0.0:4480", "[::]:4480"]);
+
+        let c = RelayConfig {
+            api_addrs: Some(vec![
+                "127.0.0.1:4480".into(),
+                "[::1]:4480".into(),
+                "192.0.2.10:4480".into(),
+            ]),
+            ..RelayConfig::default()
+        };
+        assert_eq!(c.api_addrs_beyond_loopback(), ["192.0.2.10:4480"]);
+
+        let c: RelayConfig = serde_json::from_str(r#"{ "api_addr": "127.0.0.1:4480" }"#).unwrap();
+        assert!(c.api_addrs_beyond_loopback().is_empty(), "loopback only");
+        let c: RelayConfig = serde_json::from_str(r#"{ "api_addr": "0.0.0.0:4480" }"#).unwrap();
+        assert_eq!(c.api_addrs_beyond_loopback(), ["0.0.0.0:4480"]);
     }
 
     /// The free-space floor is bounded like every other distribution knob:

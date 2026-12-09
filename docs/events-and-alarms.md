@@ -129,10 +129,11 @@ failover and failback events, and a relayed bond leg its `bond_leg_relay_moved`
 
 | Severity | Message | Trigger |
 |----------|---------|---------|
+| warning | REST API has no api_token: its tunnel and edge listings answer only on the relay's host | Emitted **once at startup** when no `api_token` is configured and at least one REST API address is not loopback (the default `0.0.0.0:4480` / `[::]:4480` included). Callers off the relay's host get `/health`, `/api/v1/stats` and `/metrics` without its per-tunnel series, and are refused (`403`) the tunnel, native-UDP session and edge listings; up to v0.21.0 those answered anyone who reached the port. Set `api_token` (32-128 characters) to read them from elsewhere; `install-relay.sh` generates one unless `--api-token` gives one. Details: `{ error_code: "relay_api_token_unset", api_addrs }`, the addresses beyond loopback. See the README, "REST API" |
 | info | Secret rotated successfully | `rotate_secret` saved the new secret to the config file and its acknowledgement was sent. The next authentication presents the new secret |
 | warning | Credential persistence failed: {error} | The config file could not be written; `{error}` reads `cannot write {path}: {reason}`. A failed write leaves the file as it was: where its directory takes new files the relay writes a temporary file beside it and renames it over, and where it does not (the packaged `/etc/bilbycast`, which is root's) it sets aside the room the new contents need before overwriting the file in place, so a full disk, a quota or the file-size limit fails before a byte changes. A rename the kernel refuses — the config file (`relay.json` in the packaged layout) bind-mounted on its own into a container (`EBUSY`), or owned by another user in a sticky directory (`EPERM`) — falls back to that in-place overwrite; when the overwrite fails too, `{reason}` reads `renaming over it was refused (…), and rewriting it in place failed: …`. Up to v0.21.0 such a write left the file cut short, and the relay would not start until it was repaired. An I/O error or a power loss part-way through an in-place overwrite can still leave it so. On `rotate_secret` the rotation is **refused** (`success: false`), so the manager keeps the old secret and the relay goes on presenting it. When a rotation's acknowledgement could not be sent, the relay puts the previous secret back in the file; if that write fails, the file keeps the new secret, which a restart before the next authentication would present. After an authentication that settled which secret the manager holds after a rotation, the relay is connected but the file may still hold a secret the manager refused, which a restart would present — on a distribution relay, until its next `configure_distribution` push, whose save writes the identity the relay authenticates with beside the distribution block |
 
-**Source**: `src/manager/client.rs`
+**Source**: `src/manager/client.rs`, `src/main.rs` (`relay_api_token_unset`)
 
 ---
 
@@ -179,18 +180,18 @@ These are generated server-side in `bilbycast-manager/crates/manager-server/src/
 |----------|-------|-------------|
 | `edge` | 6 | Edge QUIC connection lifecycle (now with structured details), incl. per-IP DoS cap |
 | `tunnel` | 15 | Tunnel state changes, authentication, lifecycle (waiting, unbound), a side taken back by the edge that showed its token (both planes), per-connection DoS cap, native plain-UDP register rejections (invalid token, per-IP session cap, implausible source address, live-slot takeover), the one-shot startup posture warning, and the native-UDP plane stopping and recovering |
-| `manager` | 6 | Manager connection and credential management |
+| `manager` | 7 | Manager connection and credential management, and the REST API's startup posture warning |
 | `distribution` | 10 | Viewer-distribution ingest lifecycle, per-IP viewer cap, the WebRTC media source pin, str0m negotiation panics, the subsystem stopping, a spent clip-export allowance, clip deletes, and tokens the previous key admitted (only on `viewer-distribution` builds) |
-| **Total** | **37** | |
+| **Total** | **38** | |
 
-The always-compiled `edge`, `tunnel`, and `manager` categories account for 27 events. The `distribution` category (10 events) is present only when the relay is built with the optional `viewer-distribution` role.
+The always-compiled `edge`, `tunnel`, and `manager` categories account for 28 events. The `distribution` category (10 events) is present only when the relay is built with the optional `viewer-distribution` role.
 
 ### By Severity
 
-The always-compiled surface (excluding the optional `distribution` category) is critical=2, warning=17, info=8.
+The always-compiled surface (excluding the optional `distribution` category) is critical=2, warning=18, info=8.
 
 | Severity | Count | Description |
 |----------|-------|-------------|
 | critical | 2 | Manager authentication failure, the native-UDP plane stopping |
-| warning | 17 | Disconnects, bind rejections, sides taken back by the edge that showed their token, protocol mismatches, QUIC failures, persistence failures, DoS-cap rejections (per-IP + per-connection + native-UDP session cap), native-UDP token rejections, native-UDP source-plausibility and live-slot-takeover refusals, and the unauthenticated-native-plane startup warning |
+| warning | 18 | Disconnects, bind rejections, sides taken back by the edge that showed their token, protocol mismatches, QUIC failures, persistence failures, DoS-cap rejections (per-IP + per-connection + native-UDP session cap), native-UDP token rejections, native-UDP source-plausibility and live-slot-takeover refusals, and the unauthenticated-native-plane and REST-API-without-token startup warnings |
 | info | 8 | Connections, tunnel activation/waiting/unbound, secret rotation, the native-UDP plane recovering |
