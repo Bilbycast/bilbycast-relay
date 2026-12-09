@@ -2060,7 +2060,9 @@ Android Chrome has no native HLS, so the page cannot function without it. See
 ## Observability
 
 `GET /metrics` on the REST listener (`:4480`, Bearer-gated when `api_token` is
-set) exposes seven distribution series. They are emitted only once the subsystem
+set; without one it answers anyone, with these series, and leaves out only the
+per-tunnel ones for a caller off the relay's host) exposes seven distribution
+series. They are emitted only once the subsystem
 has published a sample, so a plain forwarder build — or a relay with
 distribution disabled — exposes none of them, and a dashboard should treat their
 absence as "not running", not as zero.

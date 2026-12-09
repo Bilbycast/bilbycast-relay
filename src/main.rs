@@ -186,9 +186,38 @@ async fn relay() -> Result<()> {
         config.max_tunnels_per_connection,
     );
 
-    // Start REST API
+    // Start REST API. Without an api_token, callers off the relay's host get
+    // no tunnel id and no edge address (`api.rs`); say so where they can reach
+    // it, in the log and on the manager's Events page. On loopback alone every
+    // caller is on the host, a reverse proxy here that names nobody it
+    // forwards for included, so that case is logged too.
     if config.api_token.is_none() {
-        tracing::warn!("No api_token configured — REST API endpoints are open without authentication");
+        let beyond_loopback = config.api_addrs_beyond_loopback();
+        if beyond_loopback.is_empty() {
+            tracing::warn!(
+                "No api_token configured and the REST API listens only on loopback: every process \
+                 on this host reads the tunnel, native-UDP session and edge listings, and so does \
+                 everyone a reverse proxy here serves when it sets no Forwarded, X-Forwarded-For \
+                 or X-Real-IP header. Set api_token (32-128 characters) behind such a proxy."
+            );
+        } else {
+            tracing::warn!(
+                "No api_token configured and the REST API listens beyond loopback ({}): callers \
+                 off this host get /health, /api/v1/stats and /metrics without its per-tunnel \
+                 series, and are refused the tunnel, native-UDP session and edge listings. Set \
+                 api_token (32-128 characters) to read those from elsewhere.",
+                beyond_loopback.join(", ")
+            );
+            event_sender.emit_with_details(
+                manager::events::EventSeverity::Warning,
+                manager::events::category::MANAGER,
+                "REST API has no api_token: its tunnel and edge listings answer only on the relay's host",
+                serde_json::json!({
+                    "error_code": "relay_api_token_unset",
+                    "api_addrs": beyond_loopback,
+                }),
+            );
+        }
     }
     if !config.require_bind_auth {
         tracing::warn!(
@@ -202,8 +231,10 @@ async fn relay() -> Result<()> {
         // rendezvous latch turns a source address into a send target, so an
         // unauthenticated Register can *move* a slot — the contribution feed
         // stops reaching the real receiver and is delivered to whoever sent
-        // the datagram. Tunnel ids are enumerable from the open-by-default
-        // GET /api/v1/udp-sessions, so the attacker does not need to guess.
+        // the datagram. A tunnel id is not a secret to rely on: up to v0.21.0
+        // GET /api/v1/udp-sessions listed every one to anyone who reached the
+        // REST port of a relay with no api_token, and it still does to every
+        // process on the relay's host.
         //
         // SCOPE — the qualifier the neighbouring line above already carries
         // applies here too, and dropping it would make this warning false for
@@ -298,7 +329,7 @@ async fn relay() -> Result<()> {
             let router = api_router.clone();
             let stopped = shutdown::stopped(api_stop.clone());
             set.spawn(async move {
-                if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(stopped).await {
+                if let Err(e) = api::serve(listener, router, stopped).await {
                     tracing::error!("REST API on {addr}: {e}");
                 }
             });

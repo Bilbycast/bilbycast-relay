@@ -3,18 +3,25 @@
 
 //! REST API for relay health, status, and tunnel monitoring.
 //!
-//! If `api_token` is configured, all endpoints except `/health` require
-//! `Authorization: Bearer <token>`. Otherwise, all endpoints are open.
+//! With `api_token` configured, every route except `/health` needs
+//! `Authorization: Bearer <token>`. Without one, a caller on the relay's own
+//! host reads every route, and any other caller only what names no tunnel and
+//! no edge: `/health`, `/api/v1/stats`, and `/metrics` without its per-tunnel
+//! series. The tunnel, native-UDP session and edge listings refuse it with
+//! `403`. Up to v0.21.0 they answered anyone who reached the port. The two
+//! DELETEs need the token wherever the caller is.
 
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -29,35 +36,83 @@ pub struct ApiState {
     pub api_token: Option<String>,
 }
 
-/// Middleware that checks Bearer token on all routes except /health.
+/// What a caller may read, decided by [`auth_middleware`] and put on the
+/// request for the routes behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sight {
+    /// Every route: a caller that showed the `api_token`, or, with none
+    /// configured, one on the relay's own host.
+    Full,
+    /// What names no tunnel and no edge: any other caller of a relay with no
+    /// `api_token`. A tunnel id is what a bind or a native-UDP `Register`
+    /// names, and an edge's address is where its media goes.
+    Aggregates,
+}
+
+/// Request headers by which a proxy says whom it forwards for.
+const FORWARDED_HEADERS: [&str; 3] = ["forwarded", "x-forwarded-for", "x-real-ip"];
+
+/// Is the request from a caller on the relay's own host: a loopback peer that
+/// does not say it forwards for someone else?
+///
+/// A reverse proxy on this host connects from loopback for every caller it
+/// serves; one that names them in a [`FORWARDED_HEADERS`] header is not taken
+/// for a local caller, but one that names nobody makes everyone it serves
+/// local, so a relay behind such a proxy needs an `api_token`. A request with
+/// no peer address (a router served other than by [`serve`]) is not local.
+fn from_this_host(request: &Request) -> bool {
+    let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return false;
+    };
+    peer.ip().to_canonical().is_loopback()
+        && !FORWARDED_HEADERS.iter().any(|name| request.headers().contains_key(*name))
+}
+
+/// Checks the Bearer token on every route except `/health` when one is
+/// configured, and puts the caller's [`Sight`] on the request.
 async fn auth_middleware(
     State(state): State<Arc<ApiState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
-) -> impl IntoResponse {
-    // No token configured — allow all requests (backwards compatible)
-    let Some(ref expected_token) = state.api_token else {
-        return next.run(request).await;
+) -> Response {
+    let sight = match state.api_token {
+        None if from_this_host(&request) => Sight::Full,
+        None => Sight::Aggregates,
+        Some(ref expected_token) => {
+            // Extract Bearer token from Authorization header
+            let provided_token = request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .unwrap_or("");
+            if !crate::util::constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({"error": "Unauthorized — valid Bearer token required"})),
+                )
+                    .into_response();
+            }
+            Sight::Full
+        }
     };
+    request.extensions_mut().insert(sight);
+    next.run(request).await
+}
 
-    // Extract Bearer token from Authorization header
-    let auth_header = request
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok());
-
-    let provided_token = auth_header
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .unwrap_or("");
-
-    if !crate::util::constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
+/// Refuses the listings, which name tunnels and edges, to a caller that may
+/// read only aggregates. Behind [`auth_middleware`], which decides that.
+async fn listings_need_full_sight(request: Request, next: Next) -> Response {
+    if request.extensions().get::<Sight>() != Some(&Sight::Full) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Unauthorized — valid Bearer token required"})),
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "tunnel, session and edge listings answer only on the relay's own host \
+                          unless api_token is configured"
+            })),
         )
             .into_response();
     }
-
     next.run(request).await
 }
 
@@ -65,18 +120,38 @@ pub fn create_router(state: Arc<ApiState>) -> Router {
     // /health is always public
     let public = Router::new().route("/health", get(health));
 
+    // Every route that names a tunnel or an edge. A route layer, not a layer:
+    // `layer` would wrap this router's fallback too, which the merges below
+    // make the whole API's, and refuse every unknown path as a listing.
+    let listings = Router::new()
+        .route("/api/v1/tunnels", get(list_tunnels))
+        .route("/api/v1/udp-sessions", get(list_udp_sessions))
+        .route("/api/v1/edges", get(list_edges))
+        .route_layer(middleware::from_fn(listings_need_full_sight));
+
     // All other routes require auth (if api_token is configured)
     let authenticated = Router::new()
         .route("/metrics", get(prometheus_metrics))
-        .route("/api/v1/tunnels", get(list_tunnels))
         .route("/api/v1/tunnels/{id}", delete(delete_tunnel))
-        .route("/api/v1/udp-sessions", get(list_udp_sessions))
         .route("/api/v1/udp-sessions/{id}", delete(delete_udp_session))
-        .route("/api/v1/edges", get(list_edges))
         .route("/api/v1/stats", get(relay_stats))
+        .merge(listings)
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     public.merge(authenticated).with_state(state)
+}
+
+/// Serve the REST API on `listener` until `stopped` resolves. Every request
+/// carries the caller's address, by which [`auth_middleware`] tells a caller
+/// on this host from any other.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    stopped: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(stopped)
+        .await
 }
 
 // ── /health ──
@@ -209,11 +284,11 @@ async fn list_tunnels(State(state): State<Arc<ApiState>>) -> Json<TunnelsRespons
 /// over the WS control channel) is unavailable.
 ///
 /// **Fail-closed:** this destructive route only works when `api_token` is
-/// configured. With no token the relay's read-only API is open-by-default
-/// (`auth_middleware` lets everything through), and an open DELETE would let
-/// anyone reachable on the API port tear down tunnels — so it returns `403`
-/// when no token is set. When a token *is* set the middleware has already
-/// verified the Bearer token before this handler runs.
+/// configured. With no token `auth_middleware` checks no credential, and an
+/// open DELETE would let anyone who reaches the API port tear down tunnels —
+/// every process on the relay's host included, which the listings do answer —
+/// so it returns `403` when no token is set. When a token *is* set the
+/// middleware has already verified the Bearer token before this handler runs.
 ///
 /// Force-removes the live tunnel entry (so it stops showing in
 /// `waiting_ingress` / forwarding). Its edges are told, and bind it again if
@@ -362,7 +437,12 @@ async fn list_edges(State(state): State<Arc<ApiState>>) -> Json<EdgesResponse> {
 
 // ── /metrics (Prometheus) ──
 
-pub(crate) async fn prometheus_metrics(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
+/// `GET /metrics`. A caller with [`Sight::Aggregates`] gets every series
+/// except the per-tunnel ones, which are labelled with tunnel ids.
+pub(crate) async fn prometheus_metrics(
+    State(state): State<Arc<ApiState>>,
+    Extension(sight): Extension<Sight>,
+) -> impl IntoResponse {
     use std::fmt::Write;
     let mut out = String::with_capacity(8192);
 
@@ -533,7 +613,13 @@ pub(crate) async fn prometheus_metrics(State(state): State<Arc<ApiState>>) -> im
 
     // ── Per-tunnel metrics ──
 
-    if !tunnels.is_empty() {
+    if sight == Sight::Aggregates {
+        let _ = writeln!(
+            out,
+            "# Per-tunnel series are left out: this relay has no api_token, and they name its \
+             tunnels to callers off its host."
+        );
+    } else if !tunnels.is_empty() {
         let _ = writeln!(out, "# HELP bilbycast_relay_tunnel_bytes_ingress Total bytes received for a tunnel.");
         let _ = writeln!(out, "# TYPE bilbycast_relay_tunnel_bytes_ingress counter");
         for t in &tunnels {
@@ -614,4 +700,221 @@ pub(crate) async fn prometheus_metrics(State(state): State<Arc<ApiState>>) -> im
 /// TCP streams open now, on the tunnels held now.
 fn active_tcp_streams(tunnels: &[TunnelInfo]) -> u64 {
     tunnels.iter().map(|t| t.stats.tcp_streams_active).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Who reads what. A tunnel id and an edge's address go to a caller that
+    //! showed the `api_token`, or, with none configured, to one on the relay's
+    //! own host, and to nobody else.
+    use super::*;
+    use crate::protocol::{
+        EdgeMessage, RelayMessage, TunnelDirection, TunnelProtocol, read_message, write_message,
+    };
+    use crate::session::test_relay::{edge, relayed, start_relay};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const TOKEN: &str = "test-api-token-0123456789abcdef0123456789";
+    const OFF_HOST: &str = "203.0.113.9:40000";
+    const NATIVE_EDGE: &str = "198.51.100.7:5000";
+
+    /// What the relay holds that names tunnels and edges: a QUIC tunnel one
+    /// edge has bound (and that edge's connection), and a native-UDP session.
+    struct Held {
+        ctx: Arc<SessionContext>,
+        quic_tunnel: Uuid,
+        edge_addr: SocketAddr,
+        native_tunnel: Uuid,
+        /// The edge, and its control stream: the relay forgets it at its end.
+        _edge: (quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream),
+    }
+
+    impl Held {
+        /// Everything a listing or the per-tunnel series names.
+        fn names(&self) -> [String; 4] {
+            [
+                self.quic_tunnel.to_string(),
+                self.edge_addr.to_string(),
+                self.native_tunnel.to_string(),
+                NATIVE_EDGE.to_string(),
+            ]
+        }
+    }
+
+    async fn held() -> Held {
+        let (relay, cert, ctx) = start_relay();
+        let (endpoint, connection, mut send, mut recv) = edge(relay, &cert, 100).await;
+        let quic_tunnel = Uuid::new_v4();
+        let bind = EdgeMessage::TunnelBind {
+            tunnel_id: quic_tunnel,
+            direction: TunnelDirection::Ingress,
+            protocol: TunnelProtocol::Udp,
+            bind_token: None,
+        };
+        write_message(&mut send, &bind).await.unwrap();
+        let waiting: RelayMessage = read_message(&mut recv).await.unwrap();
+        assert!(matches!(waiting, RelayMessage::TunnelWaiting { .. }), "{waiting:?}");
+        let (_, edge_addr) = relayed(&ctx, &connection);
+
+        let native_tunnel = Uuid::new_v4();
+        let native_edge: SocketAddr = NATIVE_EDGE.parse().unwrap();
+        ctx.udp_sessions.latch(native_tunnel, TunnelDirection::Ingress, native_edge, 0, false, None, None);
+        assert_eq!(ctx.udp_sessions.list().len(), 1);
+
+        Held { ctx, quic_tunnel, edge_addr, native_tunnel, _edge: (endpoint, connection, send, recv) }
+    }
+
+    /// The REST API of `ctx` on loopback. With `peer`, every request appears to
+    /// come from there, as from a caller off the relay's host.
+    async fn serve_api(ctx: &Arc<SessionContext>, api_token: Option<&str>, peer: Option<&str>) -> SocketAddr {
+        let mut router = create_router(Arc::new(ApiState {
+            ctx: ctx.clone(),
+            relay_stats: ctx.relay_stats.clone(),
+            api_token: api_token.map(str::to_string),
+        }));
+        if let Some(peer) = peer {
+            let peer: SocketAddr = peer.parse().unwrap();
+            // Outermost, so it runs before `auth_middleware`, which reads it.
+            router = router.layer(middleware::from_fn(move |mut request: Request, next: Next| async move {
+                request.extensions_mut().insert(ConnectInfo(peer));
+                next.run(request).await
+            }));
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, router, std::future::pending()));
+        addr
+    }
+
+    /// The status and body of `method path`, with `headers` (whole lines).
+    async fn ask(api: SocketAddr, method: &str, path: &str, headers: &str) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(api).await.unwrap();
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let status = response[9..12].parse().unwrap();
+        (status, response.split_once("\r\n\r\n").unwrap().1.to_string())
+    }
+
+    const LISTINGS: [&str; 3] = ["/api/v1/tunnels", "/api/v1/udp-sessions", "/api/v1/edges"];
+
+    /// Each listing answers a caller on the relay's host, and between them
+    /// they name every tunnel and edge, which the per-tunnel series label too.
+    async fn reads_everything(api: SocketAddr, held: &Held, headers: &str) {
+        let mut listed = String::new();
+        for path in LISTINGS {
+            let (status, body) = ask(api, "GET", path, headers).await;
+            assert_eq!(status, 200, "{path}: {body}");
+            listed += &body;
+        }
+        for name in held.names() {
+            assert!(listed.contains(&name), "{name} not listed: {listed}");
+        }
+        let (status, metrics) = ask(api, "GET", "/metrics", headers).await;
+        assert_eq!(status, 200, "{metrics}");
+        assert!(metrics.contains(&format!("tunnel_id=\"{}\"", held.quic_tunnel)), "{metrics}");
+    }
+
+    /// Nothing that names a tunnel or an edge reaches the caller, and what
+    /// names neither still does.
+    async fn reads_aggregates(api: SocketAddr, held: &Held, headers: &str) {
+        let mut answered = String::new();
+        for path in LISTINGS {
+            let (status, body) = ask(api, "GET", path, headers).await;
+            assert_eq!(status, 403, "{path}: {body}");
+            answered += &body;
+        }
+        for path in ["/metrics", "/api/v1/stats", "/health"] {
+            let (status, body) = ask(api, "GET", path, headers).await;
+            assert_eq!(status, 200, "{path}: {body}");
+            answered += &body;
+        }
+        for name in held.names() {
+            assert!(!answered.contains(&name), "{name} reached the caller: {answered}");
+        }
+        let (_, metrics) = ask(api, "GET", "/metrics", headers).await;
+        assert!(metrics.contains("\nbilbycast_relay_tunnels_total 1\n"), "{metrics}");
+        assert!(metrics.contains("\nbilbycast_relay_udp_sessions_total 1\n"), "{metrics}");
+        assert!(!metrics.contains("bilbycast_relay_tunnel_bytes_ingress"), "{metrics}");
+        // A path the API does not have is not found, not a refused listing.
+        for path in ["/", "/api/v1/tunnel", "/api/v1/stats/"] {
+            let (status, body) = ask(api, "GET", path, headers).await;
+            assert_eq!(status, 404, "{path}: {body}");
+        }
+    }
+
+    /// Without an `api_token` the listings answer a caller on the relay's host
+    /// and refuse any other, which still gets every aggregate. Up to v0.21.0
+    /// they answered anyone who reached the port.
+    #[tokio::test]
+    async fn without_a_token_tunnels_and_edges_are_named_only_on_the_relay_host() {
+        let held = held().await;
+
+        let local = serve_api(&held.ctx, None, None).await;
+        reads_everything(local, &held, "").await;
+
+        let off_host = serve_api(&held.ctx, None, Some(OFF_HOST)).await;
+        reads_aggregates(off_host, &held, "").await;
+
+        // A proxy on the host connects from loopback for whoever it serves.
+        for header in [
+            "X-Forwarded-For: 203.0.113.9\r\n",
+            "Forwarded: for=203.0.113.9\r\n",
+            "X-Real-IP: 203.0.113.9\r\n",
+        ] {
+            reads_aggregates(local, &held, header).await;
+        }
+
+        // The DELETEs need the token wherever the caller is, as before.
+        let path = format!("/api/v1/tunnels/{}", held.quic_tunnel);
+        assert_eq!(ask(local, "DELETE", &path, "").await.0, 403);
+        let path = format!("/api/v1/udp-sessions/{}", held.native_tunnel);
+        assert_eq!(ask(local, "DELETE", &path, "").await.0, 403);
+        assert_eq!(held.ctx.router.counts().0, 1);
+        assert_eq!(held.ctx.udp_sessions.list().len(), 1);
+    }
+
+    /// With an `api_token` every caller needs it, on the host or off it, and
+    /// one that shows it reads everything from anywhere.
+    #[tokio::test]
+    async fn with_a_token_every_caller_shows_it_and_reads_everything() {
+        let held = held().await;
+        let bearer = format!("Authorization: Bearer {TOKEN}\r\n");
+        for peer in [None, Some(OFF_HOST)] {
+            let api = serve_api(&held.ctx, Some(TOKEN), peer).await;
+            for path in LISTINGS.iter().chain(&["/metrics", "/api/v1/stats"]) {
+                let (status, body) = ask(api, "GET", path, "").await;
+                assert_eq!(status, 401, "{path}: {body}");
+            }
+            assert_eq!(ask(api, "GET", "/health", "").await.0, 200);
+            reads_everything(api, &held, &bearer).await;
+        }
+    }
+
+    /// A caller is on the relay's host when its peer is loopback, in either
+    /// family or IPv4-mapped, and it is not a proxy forwarding for another.
+    #[test]
+    fn a_caller_is_on_this_host_from_loopback_and_not_through_a_proxy() {
+        let request = |peer: Option<&str>, header: Option<&str>| {
+            let mut builder = Request::builder().uri("/");
+            if let Some(peer) = peer {
+                builder = builder.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            }
+            if let Some(header) = header {
+                builder = builder.header(header, "203.0.113.9");
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+        for peer in ["127.0.0.1:1", "127.8.9.10:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+            assert!(from_this_host(&request(Some(peer), None)), "{peer}");
+            for header in FORWARDED_HEADERS {
+                assert!(!from_this_host(&request(Some(peer), Some(header))), "{peer} {header}");
+            }
+        }
+        for peer in ["192.0.2.1:1", "[2001:db8::1]:1", "[::ffff:192.0.2.1]:1", "0.0.0.0:1"] {
+            assert!(!from_this_host(&request(Some(peer), None)), "{peer}");
+        }
+        assert!(!from_this_host(&request(None, None)), "no peer address");
+    }
 }

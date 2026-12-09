@@ -57,7 +57,7 @@ The relay carries three logically distinct path types, all forwarded the same op
 |  |                                  |   |  GET .../udp-sessions       |  |
 |  |                                  |   |  (+DELETE, fail-closed)     |  |
 |  |  For each connection:            |   |  GET /api/v1/edges, /stats  |  |
-|  |    tokio::spawn(session)         |   |  GETs open; DELETEs need tok|  |
+|  |    tokio::spawn(session)         |   |  no token: ids to host only |  |
 |  +----------------------------------+   +-----------------------------+  |
 |                  |                                                        |
 |                  v                                                        |
@@ -1081,9 +1081,11 @@ box. See [`portal.md`](portal.md).
   |   - Constant-time comparison prevents timing attacks           |
   |   - Unauthenticated bind allowed if no auth registered         |
   +---------------------------------------------------------------+
-  | Layer 4: REST API Authentication (Optional)                    |
-  |   - Bearer token auth via api_token config field               |
+  | Layer 4: REST API Authentication                               |
+  |   - Bearer token auth via api_token (installer generates one)  |
   |   - /health always public; other endpoints require token       |
+  |   - No token: tunnel ids and edge addresses only on the host   |
+  |     (listings 403 off it; /metrics drops per-tunnel series)    |
   |   - Prevents unauthorized topology/tunnel enumeration          |
   +---------------------------------------------------------------+
   | Layer 5: Tunnel Isolation                                      |

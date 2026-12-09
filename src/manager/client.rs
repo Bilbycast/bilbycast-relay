@@ -4720,9 +4720,12 @@ mod distribution_counter_tests {
         // One tick, read on every surface: (bytes out, off-path sessions).
         let read = async || {
             crate::distribution::publish_telemetry(&hub, &origin, &viewer_metrics, &stats);
-            let response = crate::api::prometheus_metrics(axum::extract::State(api.clone()))
-                .await
-                .into_response();
+            let response = crate::api::prometheus_metrics(
+                axum::extract::State(api.clone()),
+                axum::Extension(crate::api::Sight::Full),
+            )
+            .await
+            .into_response();
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let text = String::from_utf8(body.to_vec()).unwrap();
             let metric = |name: &str| -> u64 {
@@ -4817,7 +4820,7 @@ mod tunnel_counter_tests {
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(crate::api::serve(listener, router, std::future::pending()));
         addr
     }
 
@@ -5110,7 +5113,7 @@ mod removal_notice_tests {
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(crate::api::serve(listener, router, std::future::pending()));
         api
     }
 

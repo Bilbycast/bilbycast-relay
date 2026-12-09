@@ -638,9 +638,10 @@ impl UdpSessionRouter {
         // a different source IP.
         //
         // `latch` was unconditional last-writer-wins, so any party who could
-        // send one `Register` for a known tunnel id — trivially harvested from
-        // the open-by-default `/api/v1/udp-sessions`, or replayed off the wire
-        // — could point a live tunnel's egress at themselves: the contribution
+        // send one `Register` for a known tunnel id — read off
+        // `/api/v1/udp-sessions`, which up to v0.21.0 listed every one to
+        // anyone on a relay with no `api_token`, or replayed off the wire —
+        // could point a live tunnel's egress at themselves: the contribution
         // feed stops reaching the real receiver and is delivered to them.
         //
         // Same-IP moves are always allowed: a NAT port rebind, a relay socket
