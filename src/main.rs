@@ -188,10 +188,19 @@ async fn relay() -> Result<()> {
 
     // Start REST API. Without an api_token, callers off the relay's host get
     // no tunnel id and no edge address (`api.rs`); say so where they can reach
-    // it, in the log and on the manager's Events page.
+    // it, in the log and on the manager's Events page. On loopback alone every
+    // caller is on the host, a reverse proxy here that names nobody it
+    // forwards for included, so that case is logged too.
     if config.api_token.is_none() {
         let beyond_loopback = config.api_addrs_beyond_loopback();
-        if !beyond_loopback.is_empty() {
+        if beyond_loopback.is_empty() {
+            tracing::warn!(
+                "No api_token configured and the REST API listens only on loopback: every process \
+                 on this host reads the tunnel, native-UDP session and edge listings, and so does \
+                 everyone a reverse proxy here serves when it sets no Forwarded, X-Forwarded-For \
+                 or X-Real-IP header. Set api_token (32-128 characters) behind such a proxy."
+            );
+        } else {
             tracing::warn!(
                 "No api_token configured and the REST API listens beyond loopback ({}): callers \
                  off this host get /health, /api/v1/stats and /metrics without its per-tunnel \
