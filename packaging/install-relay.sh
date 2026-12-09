@@ -39,10 +39,12 @@
 #   7. Writes `/etc/bilbycast/relay.json`. Manager wiring + api_token
 #      + require_bind_auth are filled in from CLI flags; without
 #      --api-token a random api_token is generated and written there.
+#      --upgrade-installer keeps an existing relay.json as it is.
 #   8. Installs the systemd unit, runs `systemctl daemon-reload` and
 #      `systemctl enable --now`.
 #   9. Polls the local relay /health endpoint for ~30 s waiting for
-#      the service to settle.
+#      the service to settle, then says so if relay.json (one
+#      --upgrade-installer kept) has no api_token.
 
 set -euo pipefail
 
@@ -443,6 +445,32 @@ new_api_token() {
 }
 # <<< api-token-default
 
+# >>> api-token-reminder (the same in install-relay.sh and upgrade-relay.sh,
+# lifted verbatim by test-portal-install.sh, which checks that — keep it
+# self-contained: it may use only its arguments)
+#
+# A relay with no api_token names no tunnel and no edge on its REST API to a
+# caller off its host. Up to v0.21.0 it named them to anyone, and before
+# install-relay.sh generated a token no install set one unless asked, so a
+# relay given a new binary over a relay.json it keeps is the one likely to
+# have none. The config is the operator's: this says so once the relay
+# answers /health and writes nothing. Report, never block — a relay.json jq
+# cannot read says nothing here.
+remind_api_token() {  # $1 = relay.json, $2 = the service
+    if jq -e '(.api_token // "") == ""' "$1" > /dev/null 2>&1; then
+        echo
+        echo "  $1 has no api_token. A relay after v0.21.0 answers its REST API's"
+        echo "  tunnel, native-UDP session and edge listings only on this host, and"
+        echo "  leaves its per-tunnel series out of /metrics for any other caller. To"
+        echo "  read them from elsewhere, add an api_token of 32-128 characters to"
+        echo "  $1 —"
+        echo "      od -An -N32 -tx1 /dev/urandom | tr -d ' \\n'"
+        echo "  makes one — then: systemctl restart $2"
+        echo "  Send it as 'Authorization: Bearer <token>' to every route but /health."
+    fi
+}
+# <<< api-token-reminder
+
 API_TOKEN_GENERATED=0
 if [[ "${UPGRADE_INSTALLER}" -eq 0 || ! -f "${CONFIG_FILE}" ]]; then
     if [[ -z "${API_TOKEN}" ]]; then
@@ -601,6 +629,9 @@ for _ in $(seq 1 30); do
             if [[ "${API_TOKEN_GENERATED}" -eq 1 ]]; then
                 echo "API  : token generated, in ${CONFIG_FILE} (sudo jq -r .api_token ${CONFIG_FILE})"
             fi
+            # Says nothing about a relay.json written above, which always has
+            # a token; one --upgrade-installer kept may have none.
+            remind_api_token "${CONFIG_FILE}" bilbycast-relay
             exit 0
         fi
     fi

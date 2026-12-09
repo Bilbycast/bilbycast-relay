@@ -196,7 +196,7 @@ moves the stream's directory aside, never for the delete after it.
 |-------|-----------|--------|
 | **Transport encryption** | TLS 1.3 via QUIC | `rustls` + `quinn` — all data encrypted in transit between edge and relay |
 | **End-to-end encryption** | ChaCha20-Poly1305 | Edge-to-edge encryption at the edge level. The relay sees only encrypted ciphertext — it cannot read tunnel payloads |
-| **REST API auth** | Bearer token (installer-generated) | If `api_token` is configured, all endpoints except `/health` require `Authorization: Bearer <token>`. Without it, tunnel ids and edge addresses go only to callers on the relay's own host: the listings refuse any other with `403` and `/metrics` leaves out its per-tunnel series. `install-relay.sh` writes a random 64-hex token unless `--api-token` gives one; `upgrade-relay.sh` never writes `relay.json`, and says so when it has none |
+| **REST API auth** | Bearer token (installer-generated) | If `api_token` is configured, all endpoints except `/health` require `Authorization: Bearer <token>`. Without it, tunnel ids and edge addresses go only to callers on the relay's own host: the listings refuse any other with `403` and `/metrics` leaves out its per-tunnel series. `install-relay.sh` writes a random 64-hex token unless `--api-token` gives one; `upgrade-relay.sh` never writes `relay.json`, and says so when it has none, as does `install-relay.sh --upgrade-installer` about the `relay.json` it keeps |
 | **Config read-back** | Credential redaction | `get_config` never carries a credential: `api_token`, the manager registration token and node secret, `distribution.token_secret`, `distribution.previous_token_secret` and cascade upstream tokens read as `"***REDACTED***"`, and a userinfo or credential query value inside a manager or cascade URL is redacted in place (`RelayConfig::redacted_json`, `redact_url`). A marker pushed back means "keep the current value", never a value |
 | **Tunnel bind auth** | HMAC-SHA256 (optional) | Manager pre-authorizes tunnels via `authorize_tunnel` command. Edges must include valid `bind_token` in `TunnelBind`. Constant-time comparison prevents timing attacks. Policy for tunnels without a pre-registered entry is controlled by `require_bind_auth`: default `false` = unauthenticated bind allowed (backwards compatible); `true` = fail-closed, recommended for production (it gates **both** planes, so flipping it on a manager-less relay refuses every bind). On the **native plain-UDP plane** the consequence is stronger than on QUIC: the rendezvous latch turns a source address into a *send* target, so an unauthenticated `Register` for an unauthorized tunnel can **move** a slot and redirect live media to the sender (media hijack), not merely join a tunnel. The relay warns about this posture at startup and emits a `relay_native_plane_unauthenticated` event |
 | **ALPN enforcement** | Protocol negotiation | Server enforces `bilbycast-relay` ALPN — prevents protocol downgrade |
@@ -731,8 +731,9 @@ running the two together would stop proving that. The job then `bash -n`s the th
 `packaging/test-portal-install.sh` against staged tarballs — shell that is
 otherwise only ever run for real, against a signed release, on somebody's server.
 Besides the portal's blocks it lifts the installer's `api-token-default` and the
-upgrade's `api-token-reminder` (marked `# >>>` / `# <<<` like the others) and runs
-them.
+`api-token-reminder` both scripts carry (marked `# >>>` / `# <<<` like the others),
+runs them, and checks that the two scripts' reminders are the same and that each
+runs it once the relay answers `/health`.
 
 Two more jobs run the hand-written browser pages, which no cargo command
 executes (`mod.rs` only serves them, or reads them as text): **`dvr-page`**

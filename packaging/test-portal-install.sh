@@ -301,6 +301,17 @@ check "an unreadable relay.json: nothing said, nothing failed" "$(remind "$RJ"; 
 check "the command it suggests makes a token the relay takes" \
   "$(cmd=$(remind "$WORK/relay.before" | sed -n 's/^ *\(od -An .*\)$/\1/p'); t=$(bash -c "$cmd")
      [[ "$t" =~ ^[0-9a-f]{64}$ ]] && echo yes || echo no)" "yes"
+check "the upgrade runs it once the new binary is healthy" \
+  "$(awk '/^if \[\[ "\$\{HEALTHY\}" -eq 1 \]\]; then$/,/^else$|^fi$/' upgrade-relay.sh \
+     | grep -c '^ *remind_api_token /etc/bilbycast/relay.json "${SERVICE_NAME}"$')" "1"
+
+echo
+echo "== install --upgrade-installer: a kept relay.json without an api_token is pointed out =="
+check "install-relay.sh carries the same reminder" \
+  "$([ "$(awk '/^# >>> api-token-reminder/,/^# <<< api-token-reminder/' install-relay.sh)" = "$REMIND" ] \
+     && echo yes || echo no)" "yes"
+check "and runs it on the relay.json it kept or wrote, once the relay answers /health" \
+  "$(awk '/^HEALTH_URL=/,/^done$/' install-relay.sh | grep -c '^ *remind_api_token "${CONFIG_FILE}" bilbycast-relay$')" "1"
 
 echo "-- $PASS passed, $FAIL failed --"
 [ "$FAIL" -eq 0 ]

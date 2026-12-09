@@ -32,7 +32,7 @@ curl -fsSL https://github.com/Bilbycast/bilbycast-relay/releases/latest/download
       [--require-bind-auth]
 ```
 
-Without `--api-token` the installer generates one (64 random hex characters), writes it to `/etc/bilbycast/relay.json` as `api_token` and says so; read it back with `sudo jq -r .api_token /etc/bilbycast/relay.json`. Every REST route but `/health` wants it (see [REST API](#rest-api)).
+Without `--api-token` the installer generates one (64 random hex characters), writes it to `/etc/bilbycast/relay.json` as `api_token` and says so; read it back with `sudo jq -r .api_token /etc/bilbycast/relay.json`. Every REST route but `/health` wants it (see [REST API](#rest-api)). `--upgrade-installer` keeps an existing `relay.json` as it is and, when that file has no `api_token`, says so once the relay answers `/health`, as `upgrade-relay.sh` does.
 
 Service controls after install:
 
