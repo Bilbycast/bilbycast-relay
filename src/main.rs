@@ -231,10 +231,9 @@ async fn relay() -> Result<()> {
         // rendezvous latch turns a source address into a send target, so an
         // unauthenticated Register can *move* a slot — the contribution feed
         // stops reaching the real receiver and is delivered to whoever sent
-        // the datagram. A tunnel id is not a secret to rely on: up to v0.21.0
-        // GET /api/v1/udp-sessions listed every one to anyone who reached the
-        // REST port of a relay with no api_token, and it still does to every
-        // process on the relay's host.
+        // the datagram. A tunnel id is not a secret to rely on: it travels in
+        // clear in every Register and media datagram on the wire, and the
+        // relay's own listings name it.
         //
         // SCOPE — the qualifier the neighbouring line above already carries
         // applies here too, and dropping it would make this warning false for
