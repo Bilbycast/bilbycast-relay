@@ -420,7 +420,7 @@ mod tests {
         // The URL guard returns before any await point, so a no-op waker
         // poll is enough to drive it to completion.
         use std::task::{Context, Poll};
-        let mut f = Box::pin(f);
+        let mut f = std::pin::pin!(f);
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         match f.as_mut().poll(&mut cx) {
