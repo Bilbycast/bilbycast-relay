@@ -34,6 +34,8 @@ pub mod stats;
 /// Watches the optional subsystems so a failure in one costs that subsystem,
 /// never the forwarder (relay#15).
 pub mod supervise;
+/// The TLS crypto provider the relay and the portal use.
+pub mod tls;
 pub mod tunnel_router;
 pub mod udp_relay;
 pub mod util;

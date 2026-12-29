@@ -6,8 +6,6 @@
 //! Here rather than in `portal_bin.rs` so the policy they carry can be tested:
 //! a builder that lives only in `main` is one no test can reach.
 
-use std::sync::Arc;
-
 /// The two clients [`super::PortalState`] holds. See its fields for why there
 /// are two.
 pub struct Clients {
@@ -72,13 +70,10 @@ impl Clients {
 /// an empty /etc/ssl/certs, which is every static-musl deployment, still
 /// reaches the manager.
 fn tls_config() -> rustls::ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
+    let mut tls = crate::tls::client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     // `use_preconfigured_tls` takes the config verbatim, so reqwest sets no
@@ -90,6 +85,7 @@ fn tls_config() -> rustls::ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::{

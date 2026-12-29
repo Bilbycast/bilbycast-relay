@@ -348,7 +348,7 @@ fn build_server_config(config: &RelayConfig) -> Result<ServerConfig> {
         _ => {
             // Generate self-signed certificate for development
             tracing::info!("No TLS cert configured, generating self-signed certificate");
-            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "bilbycast-relay".into()])
+            let cert = crate::tls::self_signed_cert(vec!["localhost".into(), "bilbycast-relay".into()])
                 .context("failed to generate self-signed cert")?;
             let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
             let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
@@ -356,7 +356,7 @@ fn build_server_config(config: &RelayConfig) -> Result<ServerConfig> {
         }
     };
 
-    let mut tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = crate::tls::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)
         .context("failed to build TLS config")?;
@@ -424,7 +424,7 @@ mod shutdown_tests {
     fn relay(
         dir: &std::path::Path,
     ) -> (QuicServer, Arc<SessionContext>, mpsc::Receiver<Event>, CertificateDer<'static>) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = crate::tls::self_signed_cert(vec!["localhost".into()]).unwrap();
         let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert_path, cert.cert.pem()).unwrap();
         std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
@@ -539,7 +539,7 @@ pub(crate) mod reset_tests {
     ) -> RelayConfig {
         let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
         if !cert_path.exists() {
-            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let cert = crate::tls::self_signed_cert(vec!["localhost".into()]).unwrap();
             std::fs::write(&cert_path, cert.cert.pem()).unwrap();
             std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
         }

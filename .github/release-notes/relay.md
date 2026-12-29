@@ -4,6 +4,13 @@ Release of bilbycast-relay version {{VERSION}}.
 
 {{CHANGES}}
 
+## Upgrading from v0.22.0 or earlier
+
+<!-- Static text: remove once no supported upgrade starts at v0.22.0 or earlier. -->
+- **TLS key exchange prefers P-384.** The TLS library now offers and takes P-384 ahead of X25519. Every mix of releases still connects and no upgrade order is needed: an older edge reaching an upgraded relay takes one more network round trip to connect.
+- **The viewer-distribution builds carry OpenSSL 4.0.4 (3.6.3 before).** It has the DTLS fixes OpenSSL published after 3.6.3, among them CVE-2026-75806 (one undersized datagram ends an established session) and CVE-2026-54874 (memory held for records sent ahead of their time). WHEP and WHIP still speak DTLS 1.2.
+- **Portal mail: lettre 0.11.27**, past RUSTSEC-2026-0665 to -0669, none of which the portal was found to reach. It refuses an email domain with a character other than letters, digits and hyphens, so the portal can send no mail to such an address.
+
 ## Upgrading from v0.21.0 or earlier
 
 <!-- Static text: remove once no supported upgrade starts at v0.21.0 or earlier. -->

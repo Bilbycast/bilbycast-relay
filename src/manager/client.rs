@@ -75,7 +75,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::tls::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -724,7 +724,7 @@ async fn connect_to_manager(
              validation is disabled. This makes the connection vulnerable to man-in-the-middle \
              attacks. Do NOT use this in production."
         );
-        let tls_config = rustls::ClientConfig::builder()
+        let tls_config = crate::tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(InsecureCertVerifier))
             .with_no_client_auth();
@@ -735,14 +735,17 @@ async fn connect_to_manager(
         let root_store = rustls::RootCertStore::from_iter(
             webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
         );
-        let inner = rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(root_store))
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(root_store),
+            std::sync::Arc::new(crate::tls::crypto_provider()),
+        )
             .build()
             .map_err(|e| format!("Failed to build certificate verifier: {e}"))?;
         let verifier = PinnedCertVerifier {
             expected_fingerprint: fingerprint.clone(),
             inner,
         };
-        let tls_config = rustls::ClientConfig::builder()
+        let tls_config = crate::tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
             .with_no_client_auth();

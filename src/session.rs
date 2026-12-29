@@ -843,10 +843,10 @@ pub(crate) mod test_relay {
         max_connections_per_ip: u32,
         max_tunnels_per_connection: u32,
     ) -> (SocketAddr, CertificateDer<'static>, Arc<SessionContext>, mpsc::Receiver<Event>) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = crate::tls::self_signed_cert(vec!["localhost".into()]).unwrap();
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = crate::tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key.into())
             .unwrap();
@@ -888,7 +888,7 @@ pub(crate) mod test_relay {
     ) -> (quinn::Endpoint, Connection, quinn::SendStream, quinn::RecvStream) {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.clone()).unwrap();
-        let mut crypto = rustls::ClientConfig::builder()
+        let mut crypto = crate::tls::client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         crypto.alpn_protocols = vec![ALPN_RELAY.to_vec()];

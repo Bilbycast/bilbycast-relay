@@ -676,8 +676,8 @@ listener in `main` before serving, so a taken port or unreadable secret exits
 at startup, and exits non-zero if either background task ever ends. Authelia's
 notifier startup check needs the listener, so Authelia is ordered after the
 portal. Adds `serde_yaml_ng`, `argon2` 0.6, `getrandom` 0.4, `lettre` 0.11
-(rustls + webpki-roots, no native-tls; at least 0.11.24, the fix for the
-STARTTLS reply injection in RUSTSEC-2026-0560) and `async-trait` to the
+(rustls + webpki-roots, no native-tls; at least 0.11.26, which has the fix for
+the STARTTLS reply injection in RUSTSEC-2026-0560) and `async-trait` to the
 `portal` feature only. Operator detail, including the upgrade steps for a portal that
 already ran either block: `docs/portal.md`.
 
@@ -711,7 +711,8 @@ Test coverage: tunnel state transitions (waiting/active), bidirectional TCP forw
 
 **CI** (`.github/workflows/ci.yml`, added for issue #3): `cargo check` + `cargo
 clippy -D warnings` + `cargo test` on **three** feature configurations — default
-(the opaque forwarder), `viewer-distribution` and `portal`. The two extra passes
+(the opaque forwarder), `viewer-distribution` (its tests on
+`viewer-distribution-vendored`, the OpenSSL the release ships) and `portal`. The two extra passes
 are not optional coverage: both features are off by default, so a default-only
 run compiles right past `src/distribution/` entirely, and past `src/portal/`,
 `src/portal_bin.rs` and `tests/portal.rs` too — the portal is a *second* binary

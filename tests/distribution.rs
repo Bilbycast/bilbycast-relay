@@ -1726,7 +1726,7 @@ async fn recv_timeout(
 /// A quinn client that trusts any cert, speaking the distribution ALPN.
 fn make_ingest_client() -> Endpoint {
     let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-    let mut crypto = rustls::ClientConfig::builder()
+    let mut crypto = bilbycast_relay::tls::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
         .with_no_client_auth();

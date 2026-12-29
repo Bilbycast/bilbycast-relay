@@ -104,7 +104,7 @@ fn make_client_endpoint() -> anyhow::Result<Endpoint> {
     let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
 
     // Trust any certificate (test only)
-    let mut crypto = rustls::ClientConfig::builder()
+    let mut crypto = bilbycast_relay::tls::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
         .with_no_client_auth();
@@ -180,12 +180,12 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
 async fn start_relay() -> anyhow::Result<SocketAddr> {
     // Generate self-signed cert
     let cert =
-        rcgen::generate_simple_self_signed(vec!["localhost".into(), "bilbycast-relay".into()])?;
+        bilbycast_relay::tls::self_signed_cert(vec!["localhost".into(), "bilbycast-relay".into()])?;
     let key_der =
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
 
-    let mut tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = bilbycast_relay::tls::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert_der],

@@ -279,7 +279,7 @@ fn portal_state(cfg: PortalConfig) -> PortalState {
 /// compile. The portal's own clients carry a finished TLS config and need
 /// none; the bare client below, which stands in for a browser, does.
 fn install_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = bilbycast_relay::tls::crypto_provider().install_default();
 }
 
 fn client() -> reqwest::Client {

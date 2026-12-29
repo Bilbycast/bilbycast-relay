@@ -370,7 +370,7 @@ pub fn encode_hello(hello: &IngestHello) -> Vec<u8> {
 /// the media itself never traverses this — only opaque ES the operator's
 /// own edge produced, encrypted again by QUIC/TLS in transit).
 pub fn build_ingest_server_config() -> Result<ServerConfig> {
-    let cert = rcgen::generate_simple_self_signed(vec![
+    let cert = crate::tls::self_signed_cert(vec![
         "localhost".into(),
         "bilbycast-distribution".into(),
     ])
@@ -378,7 +378,7 @@ pub fn build_ingest_server_config() -> Result<ServerConfig> {
     let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
 
-    let mut tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = crate::tls::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], rustls::pki_types::PrivateKeyDer::Pkcs8(key_der))
         .context("failed to build ingest TLS config")?;

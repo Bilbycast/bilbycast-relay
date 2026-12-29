@@ -66,7 +66,7 @@ impl ServerCertVerifier for AnyCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        bilbycast_relay::tls::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -79,14 +79,10 @@ fn edge() -> Endpoint {
 
 /// A QUIC client endpoint speaking `alpn`.
 fn client(alpn: &[u8]) -> Endpoint {
-    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(AnyCert))
-    .with_no_client_auth();
+    let mut crypto = bilbycast_relay::tls::client_config_builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert))
+        .with_no_client_auth();
     crypto.alpn_protocols = vec![alpn.to_vec()];
     let config = ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
