@@ -36,7 +36,9 @@ result_large_err = "allow"
 # build, quinn takes ring, and whatever leaves rustls to pick one panics. CI
 # refuses a build that has ring in it.
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
-rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+# `tls12`: the manager may sit behind a proxy that speaks nothing newer. QUIC is
+# TLS 1.3 whatever this says.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pemfile = "2.2.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["pem", "aws_lc_rs"] }
 # The keys a QUIC endpoint resets a crashed relay's connections with

@@ -4288,14 +4288,17 @@ mod link_deadline_tests {
         assert!(started.elapsed() < secs(5), "the deadline did not apply: {:?}", started.elapsed());
     }
 
-    /// The link to a manager whose certificate an authority vouches for, with
-    /// nothing else set, and with its fingerprint pinned.
-    #[tokio::test]
-    async fn a_manager_with_a_trusted_certificate_is_reached_over_tls() {
+    /// A manager answering `wss://localhost` on a certificate of its own, over
+    /// `versions` of TLS: its URL and that certificate.
+    async fn tls_manager(
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> (String, rustls::pki_types::CertificateDer<'static>) {
         let made = crate::tls::self_signed_cert(vec!["localhost".into()]).unwrap();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()).into();
         let cert = made.cert.der().clone();
-        let server = crate::tls::server_config_builder()
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
+            .with_protocol_versions(versions)
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap();
@@ -4309,28 +4312,63 @@ mod link_deadline_tests {
                 }
             }
         });
-        let reach = async |config: &ManagerConfig, roots| {
-            let connector = manager_connector(config, roots).unwrap();
-            dial_manager(&url, Some(connector), Instant::now() + secs(10)).await
+        (url, cert)
+    }
+
+    /// Dial `url` as `config` says, `roots` vouching for the manager: the TLS
+    /// version and key exchange of the link that came up.
+    async fn reach(
+        url: &str,
+        config: &ManagerConfig,
+        roots: rustls::RootCertStore,
+    ) -> Result<(rustls::ProtocolVersion, rustls::NamedGroup), String> {
+        let ws = dial_manager(url, Some(manager_connector(config, roots)?), Instant::now() + secs(10)).await?;
+        let tokio_tungstenite::MaybeTlsStream::Rustls(tls) = ws.get_ref() else {
+            panic!("not over TLS");
         };
+        let link = tls.get_ref().1;
+        Ok((link.protocol_version().unwrap(), link.negotiated_key_exchange_group().unwrap().name()))
+    }
+
+    /// `config` with nothing else set, and with `cert` pinned.
+    fn trusting_and_pinned(cert: &rustls::pki_types::CertificateDer<'_>) -> [ManagerConfig; 2] {
+        let mut pinned = manager_config(None, None);
+        pinned.cert_fingerprint = Some(compute_cert_fingerprint(cert));
+        [manager_config(None, None), pinned]
+    }
+
+    /// The link to a manager whose certificate an authority vouches for, with
+    /// nothing else set, and with its fingerprint pinned.
+    #[tokio::test]
+    async fn a_manager_with_a_trusted_certificate_is_reached_over_tls() {
+        let (url, cert) = tls_manager(rustls::DEFAULT_VERSIONS).await;
         let mut trusted = rustls::RootCertStore::empty();
         trusted.add(cert.clone()).unwrap();
-        let mut config = manager_config(None, None);
-        let mut pinned = manager_config(None, None);
-        pinned.cert_fingerprint = Some(compute_cert_fingerprint(&cert));
+        let [mut config, pinned] = trusting_and_pinned(&cert);
         for config in [&config, &pinned] {
-            let ws = reach(config, trusted.clone()).await.expect("a trusted manager");
-            let tokio_tungstenite::MaybeTlsStream::Rustls(tls) = ws.get_ref() else {
-                panic!("not over TLS");
-            };
-            let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap().name();
-            assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+            let link = reach(&url, config, trusted.clone()).await.expect("a trusted manager");
+            assert_eq!(link, (rustls::ProtocolVersion::TLSv1_3, rustls::NamedGroup::X25519MLKEM768));
         }
         // Neither passes for a certificate no public authority signed, nor for
         // another than the one pinned.
-        assert!(reach(&config, crate::tls::webpki_root_store()).await.is_err());
+        assert!(reach(&url, &config, crate::tls::webpki_root_store()).await.is_err());
         config.cert_fingerprint = Some("00:11".into());
-        assert!(reach(&config, trusted).await.is_err());
+        assert!(reach(&url, &config, trusted).await.is_err());
+    }
+
+    /// A manager behind a proxy that speaks nothing newer than TLS 1.2. The
+    /// plain relay could not reach one: only the crates of the other builds
+    /// turned TLS 1.2 on in rustls.
+    #[tokio::test]
+    async fn a_manager_behind_a_tls_1_2_proxy_is_reached() {
+        let (url, cert) = tls_manager(&[&rustls::version::TLS12]).await;
+        let mut trusted = rustls::RootCertStore::empty();
+        trusted.add(cert.clone()).unwrap();
+        for config in trusting_and_pinned(&cert) {
+            let (version, _) = reach(&url, &config, trusted.clone()).await.expect("a manager on TLS 1.2");
+            assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
+            assert!(reach(&url, &config, crate::tls::webpki_root_store()).await.is_err());
+        }
     }
 
     /// A refused connection is an error of its own stage, not a timeout.
