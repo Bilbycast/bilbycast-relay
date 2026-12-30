@@ -193,7 +193,10 @@ async fn sigterm_closes_every_edge_connection_and_exits_0() {
 /// a HANDSHAKE_DONE frame. `connect` returns once the client's half is done, a
 /// round trip earlier, and a stop in that gap closes the half-made connection
 /// at the handshake level, where an application's close code cannot go yet:
-/// the client is told `APPLICATION_ERROR`, not `CLOSE_SHUTTING_DOWN`.
+/// the client is told `APPLICATION_ERROR`, not `CLOSE_SHUTTING_DOWN`. A relay
+/// killed in that gap and started again cannot reset the connection either: a
+/// client still in its handshake repeats handshake packets, and only a packet
+/// sent after it draws a reset (RFC 9000 §10.3).
 async fn confirmed(conn: &quinn::Connection) {
     let until = Instant::now() + Duration::from_secs(5);
     while conn.stats().frame_rx.handshake_done == 0 {
@@ -237,6 +240,7 @@ async fn a_relay_killed_and_restarted_resets_every_edge_connection() {
         .await
         .expect("the relay did not answer")
         .unwrap();
+    confirmed(&conn).await;
 
     relay.signal("-KILL");
     let killed = relay.exits_by(Instant::now() + Duration::from_secs(5));
@@ -300,6 +304,7 @@ async fn a_relay_killed_and_restarted_resets_every_distribution_ingest_connectio
     .await
     .expect("the ingest did not answer")
     .unwrap();
+    confirmed(&conn).await;
     let mut uni = conn.open_uni().await.unwrap();
     let hello = IngestHello { v: 1, stream: "show".into(), token: None, has_audio: false };
     uni.write_all(&encode_hello(&hello)).await.unwrap();
@@ -459,6 +464,7 @@ async fn a_strict_relay_killed_and_restarted_resets_its_edges_and_holds_their_bi
         .await
         .expect("the relay did not answer")
         .unwrap();
+    confirmed(&conn).await;
 
     relay.signal("-KILL");
     let killed = relay.exits_by(Instant::now() + Duration::from_secs(5));
