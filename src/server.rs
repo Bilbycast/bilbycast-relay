@@ -140,7 +140,7 @@ pub async fn close(endpoints: &[quinn::Endpoint], code: u32, reason: &[u8], with
 #[derive(Clone)]
 pub struct EndpointKeys {
     /// HKDF-SHA256 extract of the node secret, or `None` without one.
-    secret: Option<ring::hkdf::Prk>,
+    secret: Option<aws_lc_rs::hkdf::Prk>,
 }
 
 /// HKDF `info` prefixes, one per key, each followed by the endpoint's bound
@@ -151,7 +151,7 @@ const CID_KEY_INFO: &[u8] = b"bilbycast-relay quic connection-id v1 ";
 /// An HKDF output length, for the connection-ID key (`u64`).
 struct OutputLen(usize);
 
-impl ring::hkdf::KeyType for OutputLen {
+impl aws_lc_rs::hkdf::KeyType for OutputLen {
     fn len(&self) -> usize {
         self.0
     }
@@ -161,7 +161,7 @@ impl EndpointKeys {
     /// The keys of a relay whose node secret is `node_secret`.
     pub fn new(node_secret: Option<&str>) -> Self {
         let secret = node_secret.filter(|s| !s.is_empty()).map(|s| {
-            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(s.as_bytes())
+            aws_lc_rs::hkdf::Salt::new(aws_lc_rs::hkdf::HKDF_SHA256, &[]).extract(s.as_bytes())
         });
         Self { secret }
     }
@@ -208,15 +208,15 @@ impl EndpointKeys {
     }
 
     /// The stateless-reset key of an endpoint bound to `bound`.
-    fn reset_key(&self, bound: std::net::SocketAddr) -> Option<ring::hmac::Key> {
+    fn reset_key(&self, bound: std::net::SocketAddr) -> Option<aws_lc_rs::hmac::Key> {
         let bound = bound.to_string();
         let info = [RESET_KEY_INFO, bound.as_bytes()];
         let okm = self
             .secret
             .as_ref()?
-            .expand(&info, ring::hmac::HMAC_SHA256)
+            .expand(&info, aws_lc_rs::hmac::HMAC_SHA256)
             .expect("HKDF-SHA256 gives 32 bytes");
-        Some(ring::hmac::Key::from(okm))
+        Some(aws_lc_rs::hmac::Key::from(okm))
     }
 
     /// The connection-ID key of an endpoint bound to `bound`.
@@ -707,7 +707,7 @@ pub(crate) mod reset_tests {
         let a: SocketAddr = "0.0.0.0:4433".parse().unwrap();
         let b: SocketAddr = "[::]:4433".parse().unwrap();
         let tag = |keys: &EndpointKeys, at: SocketAddr| {
-            keys.reset_key(at).map(|k| ring::hmac::sign(&k, b"cid").as_ref().to_vec())
+            keys.reset_key(at).map(|k| aws_lc_rs::hmac::sign(&k, b"cid").as_ref().to_vec())
         };
         let one = EndpointKeys::new(Some("s3cret"));
         assert_eq!(tag(&one, a), tag(&EndpointKeys::new(Some("s3cret")), a));
@@ -717,6 +717,16 @@ pub(crate) mod reset_tests {
         assert_ne!(one.cid_key(a), one.cid_key(b));
         assert_ne!(tag(&one, a), tag(&EndpointKeys::new(Some("another")), a));
         assert_ne!(one.cid_key(a), EndpointKeys::new(Some("another")).cid_key(a));
+        // And of no crypto library: a relay upgraded to a release on another one
+        // still resets its predecessor's connections. Worked out by hand from
+        // RFC 5869.
+        for (at, reset, cid) in [
+            (a, "b9f44a47f103ef669bb373ce1636c904e58164c74662bcb61db8f7e2488548cf", 0x19901f114f920a1e),
+            (b, "3f34f0c8971919aebca91955190896a54a21347a58d184b6401d530fb8b304db", 0x86801c9dbddec88d),
+        ] {
+            let hex: String = tag(&one, at).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!((hex.as_str(), one.cid_key(at)), (reset, Some(cid)));
+        }
         for none in [EndpointKeys::new(None), EndpointKeys::new(Some(""))] {
             assert!(tag(&none, a).is_none());
             assert!(none.cid_key(a).is_none());

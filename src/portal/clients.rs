@@ -65,16 +65,13 @@ impl Clients {
 /// Under `rustls-no-provider` it has neither: it calls the strict
 /// `CryptoProvider::get_default()`, which reads a process-installed provider
 /// and never crate features, and panics when nothing is installed. Supplying
-/// the config installs ring inline and keeps the portal on the bundled webpki
+/// the config names it and keeps the portal on the bundled webpki
 /// roots — the same roots the relay's own manager link uses — so a host with
 /// an empty /etc/ssl/certs, which is every static-musl deployment, still
 /// reaches the manager.
 fn tls_config() -> rustls::ClientConfig {
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
     let mut tls = crate::tls::client_config_builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(crate::tls::webpki_root_store())
         .with_no_client_auth();
     // `use_preconfigured_tls` takes the config verbatim, so reqwest sets no
     // ALPN of its own and the `http2` feature would never negotiate h2.

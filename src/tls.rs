@@ -11,21 +11,16 @@ use std::sync::Arc;
 use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
 
-/// ring.
+/// aws-lc-rs, whose first choice of key exchange is X25519MLKEM768: X25519 and
+/// the post-quantum ML-KEM together, so that a link recorded today stays closed
+/// to whoever can break elliptic curves later. The peer has to offer it too: an
+/// edge from before the move (bilbycast-edge#251) meets the relay on an elliptic
+/// curve alone, while a manager that terminates its own TLS offered it already.
 ///
-/// rustls 0.23.48 deprecates it for having no post-quantum key exchange. The
-/// relay stays on it because the provider rustls recommends, aws-lc-rs, would be
-/// a second crypto library in a build that has only ring, and its key exchange
-/// makes every ClientHello on the tunnels about 1.2 KB larger. That is a change
-/// to make for itself, with the edge.
-///
-/// ring's own first choice moved from X25519 to P-384 in 0.23.48, and from
-/// 0.23.49 a server takes P-384 from any client that lists it. Every mix of
-/// releases still connects; an older client reaching a newer server is asked
-/// for a second key share, one more round trip.
-#[allow(deprecated)]
+/// Its key share makes a ClientHello about 1.2 KB larger than ring's was, so a
+/// QUIC client's first flight is two datagrams, where one held it.
 pub fn crypto_provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// What `ClientConfig::builder()` gave: rustls's default protocol versions, on
@@ -33,14 +28,20 @@ pub fn crypto_provider() -> CryptoProvider {
 pub fn client_config_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
     ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
+        .expect("aws-lc-rs supports the default protocol versions")
 }
 
 /// [`client_config_builder`] for a server.
 pub fn server_config_builder() -> ConfigBuilder<ServerConfig, WantsVerifier> {
     ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
+        .expect("aws-lc-rs supports the default protocol versions")
+}
+
+/// The public authorities the relay and the portal trust: the webpki roots, so
+/// a host with an empty `/etc/ssl/certs` reaches the manager too.
+pub fn webpki_root_store() -> rustls::RootCertStore {
+    rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }
 }
 
 /// A self-signed certificate for `names` on a P-256 key. rcgen picks the key by

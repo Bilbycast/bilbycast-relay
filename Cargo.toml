@@ -28,15 +28,21 @@ result_large_err = "allow"
 
 [dependencies]
 # QUIC
-quinn = "0.11.12"
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+#
+# aws-lc-rs is the one crypto library here, for its post-quantum key exchange
+# (bilbycast-edge#251). quinn turns rustls's `ring` provider on by default,
+# lettre through its `ring` and `*-rustls-tls` features, and rcgen links the
+# ring crate by default, so each names its features: with both providers in the
+# build, quinn takes ring, and whatever leaves rustls to pick one panics. CI
+# refuses a build that has ring in it.
+quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 rustls-pemfile = "2.2.0"
-rcgen = "0.14.12"
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "aws_lc_rs"] }
 # The keys a QUIC endpoint resets a crashed relay's connections with
 # (`server::EndpointKeys`): HKDF-SHA256 from the node secret, and the HMAC key
-# type quinn signs resets with. Not new to the build: quinn and rustls already
-# link this crate, at this version, for the same work.
-ring = "0.17.14"
+# type quinn signs resets with. The crate quinn and rustls link above.
+aws-lc-rs = { version = "1", default-features = false }
 # For `HashedConnectionIdGenerator::from_key`, which quinn does not re-export:
 # a restarted endpoint must recognise the connection IDs the one before it
 # issued, or it drops their packets unanswered. The crate under quinn, already
@@ -304,7 +310,7 @@ optional = true
 version = "0.11.27"
 optional = true
 default-features = false
-features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"]
+features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots"]
 
 [dependencies.async-trait]
 version = "0.1"
@@ -325,16 +331,11 @@ required-features = ["portal"]
 # something over HTTP — the relay's own manager link is a WebSocket.
 #
 # `rustls-no-provider`, NOT `rustls`: 0.13 folded the old
-# `rustls-tls-webpki-roots` feature away, and plain `rustls` now forces
-# aws-lc-rs (a C library) into a graph that is ring-only. The portal ships in
-# the static-musl release variants, whose workflow job installs `musl-tools`
-# and nothing else: the manager's release builds aws-lc-sys that way for
-# x86_64, aarch64 has not been tried.
-# `rustls-no-provider` keeps the relay on ring, matching the `rustls` pin
-# above, at the cost of having to install the provider and supply the roots
-# ourselves — both done in `src/portal/clients.rs`, because reqwest 0.13
-# resolves its provider with the STRICT `CryptoProvider::get_default()` (never
-# from crate features) and panics when none is installed.
+# `rustls-tls-webpki-roots` feature away, and plain `rustls` trusts the host's
+# certificate store, which is empty on many a static-musl deployment. The
+# provider and the webpki roots are supplied in `src/portal/clients.rs`;
+# without them reqwest asks for the process-installed provider, never one from
+# crate features, and panics when none is installed.
 #
 # `query` is new here and not optional: `RequestBuilder::query` moved behind
 # it in 0.13, and `portal::manager_get` uses it.
@@ -368,6 +369,8 @@ tempfile = "3.27.0"
 # reconnect loop through its 5 s backoff without waiting for it.
 tokio = { version = "1.55.1", features = ["test-util"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
+# The manager's end of a TLS link. Already in the build under tokio-tungstenite.
+tokio-rustls = { version = "0.26.6", default-features = false }
 
 [[test]]
 name = "distribution"

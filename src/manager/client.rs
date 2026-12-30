@@ -301,8 +301,8 @@ type ManagerWsStream =
 /// The connected socket goes to `client_async_tls_with_config`, the function
 /// `connect_async*` calls once it has a socket of its own, so TLS, SNI,
 /// certificate pinning and the insecure verifier behave exactly as they did
-/// and so does the stream it returns. `None` as the connector is what
-/// `connect_async` passes. Nagle is left on, as those calls left it
+/// and so does the stream it returns. `None` as the connector is for the tests'
+/// `ws://` URLs ([`manager_connector`]). Nagle is left on, as those calls left it
 /// (`disable_nagle: false`).
 async fn dial_manager(
     url: &str,
@@ -690,6 +690,59 @@ impl LinkCredentials {
     }
 }
 
+/// The TLS of the manager link: `roots` vouch for the manager, beside a pinned
+/// fingerprint where there is one, unless `config` takes any certificate.
+///
+/// Made here for every mode. Without a connector tokio-tungstenite asks rustls
+/// for the process default provider, and rustls panics where the build holds
+/// two and has installed neither.
+fn manager_connector(
+    config: &ManagerConfig,
+    roots: rustls::RootCertStore,
+) -> Result<tokio_tungstenite::Connector, String> {
+    let tls_config = if config.accept_self_signed_cert {
+        // SECURITY: Require explicit env var to allow insecure connections.
+        if std::env::var("BILBYCAST_ALLOW_INSECURE").as_deref() != Ok("1") {
+            return Err(
+                "accept_self_signed_cert is enabled but BILBYCAST_ALLOW_INSECURE=1 is not set. \
+                 This is a security safeguard — self-signed cert mode disables ALL certificate \
+                 validation, making the connection vulnerable to MITM attacks. Set \
+                 BILBYCAST_ALLOW_INSECURE=1 to confirm this is intentional (dev/testing only)."
+                    .into(),
+            );
+        }
+        tracing::warn!(
+            "SECURITY WARNING: accept_self_signed_cert is enabled — ALL TLS certificate \
+             validation is disabled. This makes the connection vulnerable to man-in-the-middle \
+             attacks. Do NOT use this in production."
+        );
+        crate::tls::client_config_builder()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(InsecureCertVerifier))
+            .with_no_client_auth()
+    } else if let Some(ref fingerprint) = config.cert_fingerprint {
+        // Certificate pinning: validate CA chain AND check fingerprint
+        tracing::info!("Certificate pinning enabled (fingerprint: {}...)", &fingerprint[..fingerprint.len().min(11)]);
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            std::sync::Arc::new(crate::tls::crypto_provider()),
+        )
+            .build()
+            .map_err(|e| format!("Failed to build certificate verifier: {e}"))?;
+        let verifier = PinnedCertVerifier {
+            expected_fingerprint: fingerprint.clone(),
+            inner,
+        };
+        crate::tls::client_config_builder()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+            .with_no_client_auth()
+    } else {
+        crate::tls::client_config_builder().with_root_certificates(roots).with_no_client_auth()
+    };
+    Ok(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(tls_config)))
+}
+
 /// Open the WebSocket to the manager at `current_url`, over TLS as `config`
 /// asks, by `deadline`. It takes its arguments by value so the reconnect loop
 /// can take it as a plain function; the loop hands it a copy of the
@@ -708,54 +761,8 @@ async fn connect_to_manager(
         );
     }
 
-    let connector = if config.accept_self_signed_cert {
-        // SECURITY: Require explicit env var to allow insecure connections.
-        if std::env::var("BILBYCAST_ALLOW_INSECURE").as_deref() != Ok("1") {
-            return Err(
-                "accept_self_signed_cert is enabled but BILBYCAST_ALLOW_INSECURE=1 is not set. \
-                 This is a security safeguard — self-signed cert mode disables ALL certificate \
-                 validation, making the connection vulnerable to MITM attacks. Set \
-                 BILBYCAST_ALLOW_INSECURE=1 to confirm this is intentional (dev/testing only)."
-                    .into(),
-            );
-        }
-        tracing::warn!(
-            "SECURITY WARNING: accept_self_signed_cert is enabled — ALL TLS certificate \
-             validation is disabled. This makes the connection vulnerable to man-in-the-middle \
-             attacks. Do NOT use this in production."
-        );
-        let tls_config = crate::tls::client_config_builder()
-            .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(InsecureCertVerifier))
-            .with_no_client_auth();
-        Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(tls_config)))
-    } else if let Some(ref fingerprint) = config.cert_fingerprint {
-        // Certificate pinning: validate CA chain AND check fingerprint
-        tracing::info!("Certificate pinning enabled (fingerprint: {}...)", &fingerprint[..fingerprint.len().min(11)]);
-        let root_store = rustls::RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        );
-        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            std::sync::Arc::new(root_store),
-            std::sync::Arc::new(crate::tls::crypto_provider()),
-        )
-            .build()
-            .map_err(|e| format!("Failed to build certificate verifier: {e}"))?;
-        let verifier = PinnedCertVerifier {
-            expected_fingerprint: fingerprint.clone(),
-            inner,
-        };
-        let tls_config = crate::tls::client_config_builder()
-            .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
-            .with_no_client_auth();
-        Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(tls_config)))
-    } else {
-        // The webpki roots, as `connect_async` used.
-        None
-    };
-
-    let ws_stream = dial_manager(current_url, connector, deadline).await?;
+    let connector = manager_connector(&config, crate::tls::webpki_root_store())?;
+    let ws_stream = dial_manager(current_url, Some(connector), deadline).await?;
 
     tracing::info!("WebSocket connected, sending auth...");
 
@@ -4279,6 +4286,51 @@ mod link_deadline_tests {
         assert!(asked.await.unwrap().starts_with("GET /ws/node"), "the upgrade request was never sent");
         assert!(failed.starts_with("TLS/WebSocket upgrade with 127.0.0.1 timed out"), "{failed}");
         assert!(started.elapsed() < secs(5), "the deadline did not apply: {:?}", started.elapsed());
+    }
+
+    /// The link to a manager whose certificate an authority vouches for, with
+    /// nothing else set, and with its fingerprint pinned.
+    #[tokio::test]
+    async fn a_manager_with_a_trusted_certificate_is_reached_over_tls() {
+        let made = crate::tls::self_signed_cert(vec!["localhost".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()).into();
+        let cert = made.cert.der().clone();
+        let server = crate::tls::server_config_builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://localhost:{}/ws/node", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(tls) = acceptor.accept(tcp).await {
+                    tokio::spawn(tokio_tungstenite::accept_async(tls));
+                }
+            }
+        });
+        let reach = async |config: &ManagerConfig, roots| {
+            let connector = manager_connector(config, roots).unwrap();
+            dial_manager(&url, Some(connector), Instant::now() + secs(10)).await
+        };
+        let mut trusted = rustls::RootCertStore::empty();
+        trusted.add(cert.clone()).unwrap();
+        let mut config = manager_config(None, None);
+        let mut pinned = manager_config(None, None);
+        pinned.cert_fingerprint = Some(compute_cert_fingerprint(&cert));
+        for config in [&config, &pinned] {
+            let ws = reach(config, trusted.clone()).await.expect("a trusted manager");
+            let tokio_tungstenite::MaybeTlsStream::Rustls(tls) = ws.get_ref() else {
+                panic!("not over TLS");
+            };
+            let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap().name();
+            assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+        }
+        // Neither passes for a certificate no public authority signed, nor for
+        // another than the one pinned.
+        assert!(reach(&config, crate::tls::webpki_root_store()).await.is_err());
+        config.cert_fingerprint = Some("00:11".into());
+        assert!(reach(&config, trusted).await.is_err());
     }
 
     /// A refused connection is an error of its own stage, not a timeout.

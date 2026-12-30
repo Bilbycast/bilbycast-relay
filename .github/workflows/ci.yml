@@ -157,6 +157,15 @@ jobs:
       - name: cargo test (portal)
         run: cargo test --features portal
 
+      # rustls's `ring` provider has no post-quantum key exchange, and quinn
+      # takes it over aws-lc-rs where a build has both. One dependency's
+      # default features are enough to bring it back.
+      - name: No ring in the release build
+        run: |
+          cargo tree --locked --edges normal,build --prefix none --features viewer-distribution-vendored,portal > "$RUNNER_TEMP/tree"
+          grep '^aws-lc-rs v' "$RUNNER_TEMP/tree"
+          ! grep '^ring v' "$RUNNER_TEMP/tree"
+
       # `install-relay.sh` and `upgrade-relay.sh` are 400 lines of
       # download-and-verify that only ever run for real, against a signed
       # release, on somebody's server. Nothing here could execute them — so the
